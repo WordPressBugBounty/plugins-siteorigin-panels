@@ -2968,6 +2968,11 @@ module.exports = {
 	},
 
 	saveHeartbeat: function( thisDialog ) {
+		// A builder whose layout failed to load has nothing safe to save.
+		if ( thisDialog.builder && thisDialog.builder.model.loadFailed ) {
+			return;
+		}
+
 		var resetButton = function() {
 			jQuery( '.so-saveinline' ).removeAttr( 'disabled' );
 		};
@@ -3440,6 +3445,21 @@ module.exports = Backbone.Model.extend({
 
 	rows: {},
 
+	/**
+	 * Set when loadPanelsData() could not build the live rows from the layout it
+	 * was given. While set, the live rows are incomplete and must never be
+	 * serialized: refreshPanelsData() is a no-op and getPanelsData() returns the
+	 * layout that was being loaded, or null when that layout was unparseable.
+	 */
+	loadFailed: false,
+
+	/**
+	 * False when the data attribute holds the default empty layout rather than
+	 * a layout read from the stored field, so nothing may serialize it as if it
+	 * were the stored layout.
+	 */
+	trustedData: true,
+
 	defaults: {
 		'data': {
 			'widgets': [],
@@ -3490,10 +3510,12 @@ module.exports = Backbone.Model.extend({
 	 */
 	loadPanelsData: function ( data, position ) {
 		try {
+			// getPanelsData() is null after an unparseable load; concatPanelsData()
+			// tolerates undefined but not null.
 			if ( position === this.layoutPosition.BEFORE ) {
-				data = this.concatPanelsData( data, this.getPanelsData() );
+				data = this.concatPanelsData( data, this.getPanelsData() || {} );
 			} else if ( position === this.layoutPosition.AFTER ) {
-				data = this.concatPanelsData( this.getPanelsData(), data );
+				data = this.concatPanelsData( this.getPanelsData() || {}, data );
 			}
 
 			// Start by destroying any rows that currently exist. This will in turn destroy cells, widgets and all the associated views
@@ -3506,8 +3528,30 @@ module.exports = Backbone.Model.extend({
 			var rows = [];
 
 			if ( _.isUndefined( data.grid_cells ) ) {
-				this.trigger( 'load_panels_data' );
+				// `false` and an empty container are the builder's own "no layout
+				// yet" values. Anything else without cells, whether a partial
+				// layout, a scalar or an unrelated object, is not a layout: an
+				// empty builder built from it would let the next save replace
+				// what is stored.
+				var isEmptyContainer = ! _.isNull( data ) && typeof data === 'object' && _.isEmpty( data );
+
+				if ( data !== false && ! isEmptyContainer ) {
+					throw new Error( 'Layout data has no grid cells' );
+				}
+
+				this.finishLoad();
 				return;
+			}
+
+			// The same shape the server accepts: rows and cells are lists, and so
+			// are the widgets when present. Anything else is not a layout, and an
+			// unlocked empty builder would let an edit replace what is stored.
+			if (
+				! _.isArray( data.grid_cells ) ||
+				! _.isArray( data.grids ) ||
+				( ! _.isUndefined( data.widgets ) && ! _.isArray( data.widgets ) )
+			) {
+				throw new Error( 'Layout data is not a layout' );
 			}
 
 			var gi;
@@ -3524,7 +3568,7 @@ module.exports = Backbone.Model.extend({
 			_.each( rows, function ( row, i ) {
 				var rowAttrs = {};
 
-				if ( ! _.isUndefined( data.grids[i].style ) ) {
+				if ( ! _.isUndefined( data.grids[i].style ) && ! _.isNull( data.grids[i].style ) && _.isObject( data.grids[i].style ) ) {
 					rowAttrs.style = data.grids[i].style;
 				}
 
@@ -3541,7 +3585,7 @@ module.exports = Backbone.Model.extend({
 
 
 			if ( _.isUndefined( data.widgets ) ) {
-				return;
+				data.widgets = [];
 			}
 
 			// Add the widgets
@@ -3563,7 +3607,7 @@ module.exports = Backbone.Model.extend({
 					values: widgetData
 				} );
 
-				if ( ! _.isUndefined( panels_info.style ) ) {
+				if ( ! _.isUndefined( panels_info.style ) && ! _.isNull( panels_info.style ) && _.isObject( panels_info.style ) ) {
 					newWidget.set( 'style', panels_info.style );
 				}
 
@@ -3585,12 +3629,57 @@ module.exports = Backbone.Model.extend({
 				cell.get('widgets').add( newWidget, { noAnimate: true } );
 			} );
 
-			this.trigger( 'load_panels_data' );
+			// A layout without a widgets key loaded cleanly, so the stored copy
+			// carries the normalised empty list from here on.
+			var stored = this.get( 'data' );
+			if ( stored && typeof stored === 'object' && _.isUndefined( stored.widgets ) ) {
+				stored.widgets = [];
+			}
+
+			this.finishLoad();
 		}
 		catch ( err ) {
-			console.log( 'Error loading data: ' + err.message );
-
+			this.markLoadFailed( err );
 		}
+	},
+
+	/**
+	 * Record a completed load. Only the success exits of loadPanelsData() call
+	 * this, so a load that throws part-way keeps the failure flag it set.
+	 */
+	finishLoad: function () {
+		this.loadFailed = false;
+		this.trustedData = true;
+		this.trigger( 'load_panels_data' );
+	},
+
+	/**
+	 * Record that the live rows do not represent the layout that was loaded.
+	 * The data attribute still holds that layout: it was stored before the rows
+	 * were built, so serializing it is safe while serializing the rows is not.
+	 *
+	 * @param err Error the exception that stopped the load.
+	 */
+	markLoadFailed: function ( err ) {
+		this.loadFailed = true;
+
+		if ( window.console && console.error ) {
+			console.error( err );
+		}
+
+		this.trigger( 'load_panels_data_failed', err );
+	},
+
+	/**
+	 * Record that the layout source could not be parsed at all. The data
+	 * attribute keeps its default so the rest of the builder can still read it,
+	 * but nothing may serialize that default in place of the stored layout.
+	 *
+	 * @param err Error the parse exception.
+	 */
+	markSourceUnparseable: function ( err ) {
+		this.trustedData = false;
+		this.markLoadFailed( err );
 	},
 
 	/**
@@ -3648,6 +3737,18 @@ module.exports = Backbone.Model.extend({
 	 * Convert the content of the builder into a object that represents the page builder data
 	 */
 	getPanelsData: function () {
+
+		// The live rows are incomplete after a failed load. Hand out the layout
+		// that was being loaded instead, or nothing when there is no trusted copy.
+		if ( this.loadFailed ) {
+			var stored = this.get( 'data' );
+
+			if ( this.trustedData && stored && typeof stored === 'object' ) {
+				return JSON.parse( JSON.stringify( stored ) );
+			}
+
+			return null;
+		}
 
 		var builder = this;
 
@@ -3713,6 +3814,12 @@ module.exports = Backbone.Model.extend({
 	 * This will check all the current entries and refresh the panels data
 	 */
 	refreshPanelsData: function ( args ) {
+		// Refreshing from incomplete rows would replace the stored layout with a
+		// truncated one and mark the post dirty with it.
+		if ( this.loadFailed ) {
+			return;
+		}
+
 		args = _.extend( {
 			silent: false
 		}, args );
@@ -3978,6 +4085,10 @@ module.exports = Backbone.Model.extend( {
 	 * Set up the cell model
 	 */
 	initialize: function () {
+		if ( ! _.isObject( this.get( 'style' ) ) || _.isNull( this.get( 'style' ) ) ) {
+			this.set( 'style', {} );
+		}
+
 		this.set( 'widgets', new panels.collection.widgets() );
 		this.on( 'destroy', this.onDestroy, this );
 	},
@@ -4041,15 +4152,19 @@ module.exports = Backbone.Model.extend( {
 	 * Initialize the row model
 	 */
 	initialize: function () {
+		if ( ! _.isObject( this.get( 'style' ) ) || _.isNull( this.get( 'style' ) ) ) {
+			this.set( 'style', {} );
+		}
+
 		if ( _.isEmpty(this.get('cells') ) ) {
 			this.set('cells', new panels.collection.cells());
-		}
-		else {
+		} else {
 			// Make sure that the cells have this row set as their parent
 			this.get('cells').each( function( cell ){
 				cell.row = this;
 			}.bind( this ) );
 		}
+
 		this.on( 'destroy', this.onDestroy, this );
 	},
 
@@ -4181,6 +4296,10 @@ module.exports = Backbone.Model.extend( {
 	indexes: null,
 
 	initialize: function () {
+		if ( ! _.isObject( this.get( 'style' ) ) || _.isNull( this.get( 'style' ) ) ) {
+			this.set( 'style', {} );
+		}
+
 		var widgetClass = this.get( 'class' );
 		if ( _.isUndefined( panelsOptions.widgets[widgetClass] ) || ! panelsOptions.widgets[widgetClass].installed ) {
 			this.set( 'missing', true );
@@ -5059,6 +5178,10 @@ module.exports = Backbone.View.extend( {
 		this.listenTo( this.model, 'change:data load_panels_data', this.storeModelData );
 		this.listenTo( this.model, 'change:data load_panels_data', this.toggleWelcomeDisplay );
 
+		// A layout that fails to load locks the builder until a load completes.
+		this.listenTo( this.model, 'load_panels_data_failed', this.showLoadFailure );
+		this.listenTo( this.model, 'load_panels_data', this.clearLoadFailure );
+
 		// Handle a content change
 		this.on( 'builder_attached_to_editor', this.handleContentChange, this );
 		this.on( 'content_change', this.handleContentChange, this );
@@ -5074,7 +5197,9 @@ module.exports = Backbone.View.extend( {
 
 		if ( this.config.loadOnAttach ) {
 			this.on( 'builder_attached_to_editor', function () {
-				this.displayAttachedBuilder( { confirm: false } );
+				if ( ! this.model.loadFailed ) {
+					this.displayAttachedBuilder( { confirm: false } );
+				}
 			}, this );
 		}
 		return this;
@@ -5271,8 +5396,12 @@ module.exports = Backbone.View.extend( {
 
 		// Switch to the Page Builder interface as soon as we load the page if there are widgets or the normal editor
 		// isn't supported.
+		// A locked builder must not hide the content editor behind itself; its
+		// notice is shown beneath the editor instead.
 		var data = this.model.get( 'data' );
-		if ( !_.isEmpty( data.widgets ) || !_.isEmpty( data.grids ) || !this.supports( 'revertToEditor' ) ) {
+		if ( this.model.loadFailed ) {
+			metabox.show().find( '> .inside' ).show();
+		} else if ( !_.isEmpty( data.widgets ) || !_.isEmpty( data.grids ) || !this.supports( 'revertToEditor' ) ) {
 			this.displayAttachedBuilder( { confirm: false } );
 		}
 
@@ -5343,6 +5472,15 @@ module.exports = Backbone.View.extend( {
 			confirm: true
 		}, options );
 
+		// A locked builder has nothing to switch to. Show its notice beneath the
+		// content editor and leave the editor in place, since the controls that
+		// would switch back are part of what the lock hides.
+		if ( this.model.loadFailed ) {
+			this.metabox.show().find( '> .inside' ).show();
+
+			return false;
+		}
+
 		// Switch to the Page Builder interface
 
 		if ( options.confirm ) {
@@ -5390,9 +5528,11 @@ module.exports = Backbone.View.extend( {
 		var builderID = builderView.$el.attr( 'id' );
 		var container = 'parent';
 
-		if ( ! $( 'body' ).hasClass( 'wp-customizer' ) && $( 'body' ).attr( 'class' ).match( /version-([0-9-]+)/ )[0].replace( /\D/g,'' ) < 59 ) {
-			wpVersion = '#wpwrap';
-		}
+		// A dead branch here set the sortable container to '#wpwrap' below
+		// WordPress 5.9, which is now the declared minimum. It never took effect
+		// anyway: it assigned to an undeclared `wpVersion` while the sortable reads
+		// `container`. It also threw in the block editor canvas, whose body has no
+		// version-* class, aborting sortable setup entirely.
 
 		// Create the sortable element for rows.
 		this.rowsSortable = this.$( '.so-rows-container:not(.sow-row-color)' ).sortable( {
@@ -5476,8 +5616,10 @@ module.exports = Backbone.View.extend( {
 				data = JSON.parse( data );
 			}
 			catch ( err ) {
-				console.log( "Failed to parse Page Builder layout data from supplied data field." );
-				data = {};
+				// Leave the field as it is: loading an empty layout in its place
+				// would delete the stored one on the next save.
+				this.model.markSourceUnparseable( err );
+				return this;
 			}
 
 			this.setData( data );
@@ -5691,7 +5833,7 @@ module.exports = Backbone.View.extend( {
 	 * Show the current live editor
 	 */
 	displayLiveEditor: function () {
-		if ( _.isUndefined( this.liveEditor ) ) {
+		if ( _.isUndefined( this.liveEditor ) || this.model.loadFailed ) {
 			return;
 		}
 
@@ -5756,7 +5898,8 @@ module.exports = Backbone.View.extend( {
 		// Make sure we actually need to copy content.
 		if ( panelsOptions.copy_content	&& ( panels.helpers.editor.isBlockEditor() || panels.helpers.editor.isClassicEditor( this ) ) ) {
 			var panelsData = this.model.getPanelsData();
-			if ( !_.isEmpty( panelsData.widgets ) ) {
+			// getPanelsData() is null after an unparseable load.
+			if ( panelsData && !_.isEmpty( panelsData.widgets ) ) {
 				// We're going to create a copy of page builder content into the post content
 				$.post(
 					panelsOptions.ajaxurl,
@@ -5826,7 +5969,10 @@ module.exports = Backbone.View.extend( {
 		var editor = typeof tinyMCE !== 'undefined' ? tinyMCE.get( 'content' ) : false;
 		var editorContent = ( editor && _.isFunction( editor.getContent ) ) ? editor.getContent() : $( 'textarea#content' ).val();
 
+		// A locked builder never converts editor content into a layout: that
+		// would clear the failure and serialize a layout the user never saw.
 		if (
+			! this.model.loadFailed &&
 			(
 				_.isEmpty( this.model.get( 'data' ) ) ||
 				( _.isEmpty( this.model.get( 'data' ).widgets ) && _.isEmpty( this.model.get( 'data' ).grids ) )
@@ -5920,10 +6066,96 @@ module.exports = Backbone.View.extend( {
 	 * This shows or hides the welcome display depending on whether there are any rows in the collection.
 	 */
 	toggleWelcomeDisplay: function () {
+		// The welcome message is part of the locked region; showing it would
+		// expose its add-widget links.
+		if ( this.model.loadFailed ) {
+			return;
+		}
+
 		if ( !this.model.get( 'rows' ).isEmpty() ) {
 			this.$( '.so-panels-welcome-message' ).hide();
 		} else {
 			this.$( '.so-panels-welcome-message' ).show();
+		}
+	},
+
+	/**
+	 * Lock the builder after a layout failed to load. Every control is hidden
+	 * and made inert so nothing can edit the incomplete rows, and the data
+	 * field is disabled so a post save carries no layout at all and the server
+	 * leaves the stored one untouched. Only the notice stays reachable.
+	 *
+	 * @param err Error the exception that stopped the load.
+	 */
+	showLoadFailure: function ( err ) {
+		var message = ( err && err.message ) ? err.message : String( err );
+
+		// A second failure before a load completes only refreshes the message.
+		if ( this.$el.hasClass( 'so-panels-load-failed' ) ) {
+			this.$( '> .so-panels-load-failed-notice .so-load-failed-error' ).text( message );
+			return;
+		}
+
+		var locked = [];
+		this.$el.children().each( function ( i, child ) {
+			locked.push( {
+				el: child,
+				hidden: child.hasAttribute( 'hidden' ),
+				inert: child.hasAttribute( 'inert' )
+			} );
+			child.setAttribute( 'hidden', '' );
+			child.setAttribute( 'inert', '' );
+		} );
+		this.loadFailureLocked = locked;
+
+		var $notice = $( '<div class="so-panels-load-failed-notice"></div>' );
+		$notice.append( $( '<p></p>' ).text( panelsOptions.loc.load_failed ) );
+		$notice.append( $( '<p class="so-load-failed-error"></p>' ).text( message ) );
+		$notice.append(
+			$( '<button type="button" class="button"></button>' )
+				.text( panelsOptions.loc.reload )
+				.on( 'click', function () {
+					window.location.reload();
+				} )
+		);
+
+		this.$el.addClass( 'so-panels-load-failed' ).prepend( $notice );
+
+		if ( this.dataField ) {
+			this.dataField.prop( 'disabled', true );
+		}
+
+		// The admin bar's Live Editor link opens the editor before the layout
+		// loads, so an open Live Editor is closed here rather than prevented.
+		if ( this.liveEditor && this.liveEditor.$el.is( ':visible' ) ) {
+			this.liveEditor.close( false );
+		}
+	},
+
+	/**
+	 * Undo showLoadFailure() once a load completes. Attributes a child already
+	 * carried before the lock are left in place.
+	 */
+	clearLoadFailure: function () {
+		if ( ! this.$el.hasClass( 'so-panels-load-failed' ) ) {
+			return;
+		}
+
+		_.each( this.loadFailureLocked, function ( prior ) {
+			if ( ! prior.hidden ) {
+				prior.el.removeAttribute( 'hidden' );
+			}
+			if ( ! prior.inert ) {
+				prior.el.removeAttribute( 'inert' );
+			}
+		} );
+		this.loadFailureLocked = [];
+
+		this.$( '> .so-panels-load-failed-notice' ).remove();
+		this.$el.removeClass( 'so-panels-load-failed' );
+
+		if ( this.dataField ) {
+			this.dataField.prop( 'disabled', false );
 		}
 	},
 
@@ -6071,11 +6303,14 @@ module.exports = Backbone.View.extend( {
 				cellView.row.builder.trigger( 'widget_sortable_move' );
 			},
 			remove: function ( e, ui ) {
+				// Between this handler and the receiving cell's, the widget belongs to
+				// no cell. Refreshing here would serialize a layout without it, so the
+				// settled state is left to receive, or to stop when the widget has
+				// left this builder.
 				cellView.model.get( 'widgets' ).remove(
 					$( ui.item ).data( 'view' ).model,
 					{ silent: true }
 				);
-				builderModel.refreshPanelsData();
 			},
 			receive: function ( e, ui ) {
 				var widgetView = $( ui.item ).data( 'view' );
@@ -6103,6 +6338,11 @@ module.exports = Backbone.View.extend( {
 					widget.model.moveToCell( targetCell.model, {}, $$.index() );
 					widget.cell = targetCell;
 
+					builderModel.refreshPanelsData();
+				} else {
+					// The widget has left this builder, so this is where its departure
+					// is serialized. Within one builder the receiving cell has already
+					// stored the settled layout and this call finds nothing to do.
 					builderModel.refreshPanelsData();
 				}
 			},
@@ -6411,7 +6651,11 @@ module.exports = Backbone.View.extend( {
 	tabbed: false,
 	rendered: false,
 	builder: false,
-	className: 'so-panels-dialog-wrapper',
+	// wp-core-ui is what WordPress scopes its admin button and form styling to.
+	// The block editor canvas is an iframe whose body does not carry it, and the
+	// dialog is appended to that body, so without this its controls fall back to
+	// browser defaults.
+	className: 'so-panels-dialog-wrapper wp-core-ui',
 	dialogClass: '',
 	dialogIcon: 'add-widget',
 	parentDialog: false,
@@ -7720,9 +7964,10 @@ module.exports = Backbone.View.extend( {
 	 */
 	toggleVisibilityFade: function() {
 		var styles = this.model.attributes.style;
-		if ( typeof styles == 'undefined' ) {
+		if ( typeof styles == 'undefined' || styles === null || typeof styles !== 'object' ) {
 			return;
 		}
+
 		if (
 			this.checkIfStyleExists( styles, 'disable_row' ) ||
 			this.checkIfStyleExists( styles, 'disable_desktop' ) ||
@@ -8261,14 +8506,63 @@ module.exports = Backbone.View.extend( {
 		// Set up the image select fields
 		this.$( '.style-field-image' ).each( function () {
 			var frame = null;
+			var frameMedia = null;
 			var $s = $( this );
+
+			// Inside the block editor canvas the styles form runs in an iframe
+			// that has no wp.media of its own. The Widgets Bundle solves this for
+			// its own media fields by reaching for window.top.wp.media
+			// (base/inc/fields/js/media-field.js:26). Same approach here: prefer
+			// the local one, fall back to the top window.
+			// Usable means callable AND carrying attachment(), because both are
+			// used below. A partially initialised wp.media can satisfy a bare
+			// truthiness check and then throw.
+			var usableMedia = function( candidate ) {
+				return typeof candidate === 'function' &&
+					typeof candidate.attachment === 'function' ?
+					candidate :
+					null;
+			};
+
+			var soMedia = function() {
+				var local = typeof wp !== 'undefined' && wp ? usableMedia( wp.media ) : null;
+
+				if ( local ) {
+					return local;
+				}
+
+				try {
+					if ( window.top && window.top.wp ) {
+						return usableMedia( window.top.wp.media );
+					}
+				} catch ( e ) {
+					// Cross-origin top window. Nothing we can do.
+				}
+
+				return null;
+			};
 
 			$s.find( '.so-image-selector' ).on( 'click', function( e ) {
 				e.preventDefault();
 
 				if ( frame === null ) {
+					// Resolve once and keep it for this frame's lifetime, so the
+					// select handler below cannot pick up a different API than the
+					// one the frame was built from.
+					frameMedia = soMedia();
+
+					if ( ! frameMedia ) {
+						// Neither window has a usable media API. Say so rather than
+						// leaving the control silently inert.
+						if ( window.console && typeof window.console.warn === 'function' ) {
+							console.warn( 'SiteOrigin Page Builder: the media library is unavailable in this context, so the image selector cannot open.' );
+						}
+
+						return;
+					}
+
 					// Create the media frame.
-					frame = wp.media( {
+					frame = frameMedia( {
 						// Set the title of the modal.
 						title: panelsOptions.add_media,
 
@@ -8290,7 +8584,7 @@ module.exports = Backbone.View.extend( {
 						var selection = frame.state().get( 'selection' );
 						var selectedImage = $s.find( '.so-image-selector > input' ).val();
 						if ( selectedImage ) {
-							selection.add( wp.media.attachment( selectedImage ) );
+							selection.add( frameMedia.attachment( selectedImage ) );
 						}
 					} );
 
@@ -8740,9 +9034,10 @@ module.exports = Backbone.View.extend( {
 	 */
 	toggleVisibilityFade: function() {
 		var styles = this.model.attributes.style;
-		if ( typeof styles == 'undefined' ) {
+		if ( typeof styles == 'undefined' || styles === null || typeof styles !== 'object' ) {
 			return;
 		}
+
 		if (
 			this.checkIfStyleExists( styles, 'disable_widget' ) ||
 			this.checkIfStyleExists( styles, 'disable_desktop' ) ||

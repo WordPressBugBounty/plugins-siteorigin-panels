@@ -18,7 +18,7 @@
  * exposure, like the read-only REST route in inc/ai-exposure.php. The premium
  * addon will later IMPLEMENT the AI behaviour that CALLS these abilities.
  *
- * @since {NEXT_VERSION}
+ * @since 2.36.1
  * @api
  */
 class SiteOrigin_Panels_Abilities {
@@ -57,7 +57,7 @@ class SiteOrigin_Panels_Abilities {
 	 * the AIOSEO precedent). Guarded for environments without the Abilities API,
 	 * same as register_abilities(), so core never fatals on WP < 6.9.
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.36.1
 	 * @api
 	 */
 	public function register_ability_category() {
@@ -81,7 +81,7 @@ class SiteOrigin_Panels_Abilities {
 	 * plugin absent): we bail early rather than fatal. The plugin supports a wide
 	 * range of WordPress versions, so core must stay safe where the API is missing.
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.36.1
 	 * @api
 	 */
 	public function register_abilities() {
@@ -136,7 +136,7 @@ class SiteOrigin_Panels_Abilities {
 				'permission_callback' => array( $this, 'layout_get_permission' ),
 				'execute_callback'    => array( $this, 'layout_get' ),
 				'meta'                => array(
-					'readonly'     => true,
+					'annotations'  => array( 'readonly' => true ),
 					'show_in_rest' => true,
 				),
 			)
@@ -197,7 +197,7 @@ class SiteOrigin_Panels_Abilities {
 	 * Authorization, not just authentication: the caller must be able to edit the
 	 * target post to update its layout (mirrors the read seam's check).
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.36.1
 	 * @api
 	 *
 	 * @param array $input Ability input — expects post_id.
@@ -232,7 +232,7 @@ class SiteOrigin_Panels_Abilities {
 	 * The incoming layout MUST traverse process_raw_widgets() before persist — the
 	 * same §3 guarantee every other write path enforces; input is never trusted raw.
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.36.1
 	 * @api
 	 *
 	 * @param array $input Ability input — expects post_id, panels_data; optional block_index.
@@ -414,6 +414,8 @@ class SiteOrigin_Panels_Abilities {
 		// Apply the same public pre-save filter save_post applies, so third-party
 		// pre-save transforms run on ability writes too.
 		$panels_data = apply_filters( 'siteorigin_panels_data_pre_save', $panels_data, $post, $post_id );
+		// A pre-save callback can write a style that is not an array; the builder cannot load one.
+		$panels_data = SiteOrigin_Panels_Styles_Admin::single()->remove_invalid_styles( $panels_data );
 
 		// Unconditional kses floor for the AI meta write (Audit #1 fix 1b): the
 		// whole write is AI-originated, and AI output is prompt-injectable no
@@ -695,7 +697,7 @@ class SiteOrigin_Panels_Abilities {
 	 * Authorization, not just authentication: the caller must be able to edit the
 	 * target post to read its layout (mirrors the read REST route).
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.36.1
 	 * @api
 	 *
 	 * @param array $input Ability input — expects post_id.
@@ -721,7 +723,7 @@ class SiteOrigin_Panels_Abilities {
 	 * Returns the SAME { post_id, source, layouts } shape as the read REST route
 	 * by delegating to the shared reader, so REST and ability consumers never drift.
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.36.1
 	 * @api
 	 *
 	 * @param array $input Ability input — expects post_id.
