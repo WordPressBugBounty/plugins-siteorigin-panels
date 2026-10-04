@@ -3,8 +3,8 @@ Tags: page builder, website builder, responsive design, drag and drop, visual ed
 Requires at least: 5.9
 Tested up to: 7.1
 Requires PHP: 7.0.0
-Stable tag: 2.36.1
-Build time: 2026-09-23T20:16:52+01:00
+Stable tag: 2.37.0
+Build time: 2026-10-04T13:51:54+01:00
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl.html
 Donate link: https://siteorigin.com/downloads/premium/
@@ -120,6 +120,13 @@ Page Builder is compatible with the vast majority of third-party plugins and wid
 SiteOrigin offers a single premium plugin that enhances and extends Page Builder, the Widgets Bundle, SiteOrigin CSS and all of our free themes. Find out more about [SiteOrigin Premium](https://siteorigin.com/downloads/premium/) and the powerful addons it offers.
 
 == Changelog ==
+
+= 2.37.0 – 04 October 2026 =
+* Layouts: Validated the layout structure before an ability update, and standardized the identifiers used in generated CSS selectors so unusual values can't affect page styling.
+* Layouts: Limited direct changes to stored layout data to users who can post unfiltered HTML, to harden against stored cross-site scripting.
+* Settings: Fixed a PHP warning on every page when a theme declares Page Builder support without settings.
+* Admin: Refreshed the SiteOrigin Premium suggestions and added the Landing Page, Custom Layouts, Lightbox Builder, Custom Palette and Page Background Addons.
+* Developer: Added the `siteorigin_panels_layout_update_pre_write` filter, which can stop a `siteorigin-panels/layout-update` write before it is stored, and made the layout abilities available to MCP clients.
 
 = 2.36.1 – 18 September 2026 =
 * Builder: Fixed a widget being dropped from the layout when it was dragged into a different row or column.
