@@ -2424,7 +2424,7 @@ module.exports = panels.view.dialog.extend( {
 
 } );
 
-},{"../view/widgets/js-widget":35}],10:[function(require,module,exports){
+},{"../view/widgets/js-widget":36}],10:[function(require,module,exports){
 var panels = window.panels, $ = jQuery;
 
 module.exports = panels.view.dialog.extend( {
@@ -2788,6 +2788,9 @@ module.exports = {
  * when a full reload is needed. It returns a patch only when the change is a pure reorder of rows, a pure
  * reorder or move of widgets between non-empty cells, or a change of cell weights, and nothing else.
  *
+ * structureChange() describes a change that only adds or removes widgets and rows, with the position the server
+ * numbers every row, cell and widget with before and after.
+ *
  * Depends only on `_`, so the node unit tests can load it.
  */
 
@@ -2844,7 +2847,7 @@ var index = function ( snap ) {
 		return null;
 	}
 
-	var out = { rowOrder: [], rows: {}, cells: {}, widgets: {}, lastRow: null };
+	var out = { rowOrder: [], rows: {}, cells: {}, widgets: {}, lastRow: null, generated: _.isArray( snap.generated ) ? snap.generated : [] };
 	var cellIndex = 0;
 	var widgetIndex = 0;
 	var valid = true;
@@ -2901,6 +2904,49 @@ var round4 = function ( value ) {
 	return Math.round( value * 10000 ) / 10000;
 };
 
+/**
+ * A widget's data without some `panels_info` keys.
+ */
+var omitInfo = function ( widgetData, keys ) {
+	var out = copy( widgetData );
+	if ( out && _.isObject( out.panels_info ) ) {
+		out.panels_info = _.omit( out.panels_info, keys || [] );
+	}
+
+	return out;
+};
+
+/**
+ * The `widget_id` key when either snapshot made the widget's id up: the builder gives a widget with no stored id a
+ * new one on every read, so two reads differ without the widget having changed. A stored id that differs is a change.
+ */
+var idKeys = function ( a, b, cid ) {
+	return _.contains( a.generated, cid ) || _.contains( b.generated, cid ) ? [ 'widget_id' ] : [];
+};
+
+/**
+ * Where the server numbers each row, cell and widget of an indexed snapshot: `pg-{row}`, `pgc-{row}-{cell}`,
+ * `panel-{row}-{cell}-{widget}` and the flat `data-index` of a widget.
+ */
+var positionsOf = function ( indexed ) {
+	var out = { rows: {}, cells: {}, widgets: {} };
+	var flat = 0;
+
+	_.each( indexed.rowOrder, function ( rowCid, ri ) {
+		out.rows[ rowCid ] = ri;
+
+		_.each( indexed.rows[ rowCid ].cells, function ( cellCid, ci ) {
+			out.cells[ cellCid ] = { row: ri, cell: ci };
+
+			_.each( indexed.cells[ cellCid ].widgets, function ( widgetCid, wi ) {
+				out.widgets[ widgetCid ] = { row: ri, cell: ci, widget: wi, index: flat++ };
+			} );
+		} );
+	} );
+
+	return out;
+};
+
 module.exports = {
 
 	/**
@@ -2947,10 +2993,11 @@ module.exports = {
 	 *
 	 * @param {panels.model.builder} builderModel
 	 * @param {Object} [data] The data that was posted, when the caller already has it. Defaults to getPanelsData().
-	 * @return {{ data: Object, rows: Array }}
+	 * @return {{ data: Object, rows: Array, generated: string[] }} `generated`: the widgets that have no stored `widget_id`.
 	 */
 	snapshot: function ( builderModel, data ) {
-		var rows = [];
+		var rows = [],
+			generated = [];
 
 		builderModel.get( 'rows' ).each( function ( row ) {
 			rows.push( {
@@ -2960,6 +3007,10 @@ module.exports = {
 						cid: cell.cid,
 						weight: cell.get( 'weight' ),
 						widgets: cell.get( 'widgets' ).map( function ( widget ) {
+							if ( _.isEmpty( widget.get( 'widget_id' ) ) ) {
+								generated.push( widget.cid );
+							}
+
 							return widget.cid;
 						} ),
 					};
@@ -2970,6 +3021,7 @@ module.exports = {
 		return {
 			data: copy( data === undefined ? builderModel.getPanelsData() : data ),
 			rows: rows,
+			generated: generated,
 		};
 	},
 
@@ -3009,7 +3061,7 @@ module.exports = {
 		_.each( b.rowOrder, function ( rowCid ) {
 			_.each( b.rows[ rowCid ].cells, function ( cellCid ) {
 				_.each( b.cells[ cellCid ].widgets, function ( widgetCid ) {
-					if ( ! same( a.widgets[ widgetCid ], b.widgets[ widgetCid ] ) ) {
+					if ( ! same( omitInfo( a.widgets[ widgetCid ], idKeys( a, b, widgetCid ) ), omitInfo( b.widgets[ widgetCid ], idKeys( a, b, widgetCid ) ) ) ) {
 						changed.push( widgetCid );
 					}
 				} );
@@ -3020,11 +3072,200 @@ module.exports = {
 	},
 
 	/**
+	 * The rows, cells and widgets whose style object changed between two snapshots that are otherwise the
+	 * same: the same rows, cells and widgets in the same places, the same cell weights, and equal row, cell
+	 * and widget settings apart from `style`. Null when anything else differs, when no style differs, or
+	 * when a snapshot cannot be trusted.
+	 *
+	 * @param {Object} prev Snapshot the preview shows.
+	 * @param {Object} next Snapshot of the builder now.
+	 * @return {null|{ rows: string[], cells: string[], widgets: string[] }} Cids of the changed rows, cells and widgets.
+	 */
+	styleChange: function ( prev, next ) {
+		var a = index( prev );
+		var b = index( next );
+
+		if ( ! a || ! b || ! same( a.rowOrder, b.rowOrder ) ) {
+			return null;
+		}
+
+		var out = { rows: [], cells: [], widgets: [] };
+		var structureSame = _.every( b.rowOrder, function ( rowCid ) {
+			var before = a.rows[ rowCid ];
+			var after = b.rows[ rowCid ];
+
+			if ( ! same( before.cells, after.cells ) || ! same( without( before.grid, [ 'style' ] ), without( after.grid, [ 'style' ] ) ) ) {
+				return false;
+			}
+			if ( ! same( ( before.grid || {} ).style, ( after.grid || {} ).style ) ) {
+				out.rows.push( rowCid );
+			}
+
+			return _.every( after.cells, function ( cellCid ) {
+				var cellBefore = a.cells[ cellCid ];
+				var cellAfter = b.cells[ cellCid ];
+
+				if (
+					! same( cellBefore.widgets, cellAfter.widgets ) ||
+					! same( without( cellBefore.data, [ 'style' ] ), without( cellAfter.data, [ 'style' ] ) )
+				) {
+					return false;
+				}
+				if ( ! same( cellBefore.data.style, cellAfter.data.style ) ) {
+					out.cells.push( cellCid );
+				}
+
+				return _.every( cellAfter.widgets, function ( widgetCid ) {
+					var widgetBefore = copy( a.widgets[ widgetCid ] );
+					var widgetAfter = copy( b.widgets[ widgetCid ] );
+
+					// `raw` marks form values the preview processes, and a widget without a stored `widget_id` gets a new
+					// one on every read; the page compare sees any difference either makes.
+					widgetBefore.panels_info = without( widgetBefore.panels_info, [ 'style', 'raw', 'widget_id' ] );
+					widgetAfter.panels_info = without( widgetAfter.panels_info, [ 'style', 'raw', 'widget_id' ] );
+					if ( ! same( widgetBefore, widgetAfter ) ) {
+						return false;
+					}
+					if ( ! same( ( a.widgets[ widgetCid ].panels_info || {} ).style, ( b.widgets[ widgetCid ].panels_info || {} ).style ) ) {
+						out.widgets.push( widgetCid );
+					}
+
+					return true;
+				} );
+			} );
+		} );
+
+		if ( ! structureSame || ( ! out.rows.length && ! out.cells.length && ! out.widgets.length ) ) {
+			return null;
+		}
+
+		return out;
+	},
+
+	/**
+	 * The widgets and rows added and removed between two snapshots, when that is all that differs: the retained
+	 * rows keep their order and the last row is the same row, retained rows and cells have the same settings, each
+	 * retained widget stays in its cell in the same order with the same values (its position and `widget_id`
+	 * apart), no retained cell becomes empty or stops being empty, and each retained cell that gains a widget keeps a
+	 * retained widget to insert next to. Null for anything else, when nothing was added or removed, or when a
+	 * snapshot cannot be trusted.
+	 *
+	 * @param {Object} prev Snapshot the preview shows.
+	 * @param {Object} next Snapshot of the builder now.
+	 * @return {null|Object} Cids of `addedRows`, `removedRows`, `addedWidgets`, `removedWidgets`; `affected`: the
+	 *         removed widgets and the retained widgets whose position id or data-index changes; `before` and `after`: positions().
+	 */
+	structureChange: function ( prev, next ) {
+		var a = index( prev );
+		var b = index( next );
+
+		if ( ! a || ! b || ! a.lastRow || a.lastRow !== b.lastRow ) {
+			return null;
+		}
+
+		var keptRows = _.filter( a.rowOrder, function ( cid ) {
+			return !! b.rows[ cid ];
+		} );
+		if ( ! same( keptRows, _.filter( b.rowOrder, function ( cid ) {
+			return !! a.rows[ cid ];
+		} ) ) ) {
+			return null;
+		}
+
+		var ok = _.every( keptRows, function ( rowCid ) {
+			if ( ! same( a.rows[ rowCid ].grid, b.rows[ rowCid ].grid ) || ! same( a.rows[ rowCid ].cells, b.rows[ rowCid ].cells ) ) {
+				return false;
+			}
+
+			return _.every( b.rows[ rowCid ].cells, function ( cellCid ) {
+				var before = a.cells[ cellCid ];
+				var after = b.cells[ cellCid ];
+				var kept = function ( list, other ) {
+					return _.filter( list, function ( cid ) {
+						return !! other[ cid ];
+					} );
+				};
+				var keptBefore = kept( before.widgets, b.widgets );
+				var keptAfter = kept( after.widgets, a.widgets );
+
+				// Cell settings, apart from the position, are unchanged; no cell becomes empty or stops being empty.
+				if (
+					! same( without( before.data, [ 'grid', 'index' ] ), without( after.data, [ 'grid', 'index' ] ) ) ||
+					( before.widgets.length > 0 ) !== ( after.widgets.length > 0 ) ||
+					! same( keptBefore, keptAfter )
+				) {
+					return false;
+				}
+
+				// A cell that gains a widget keeps a retained one to insert next to.
+				return after.widgets.length === keptAfter.length || keptAfter.length > 0;
+			} );
+		} );
+		if ( ! ok ) {
+			return null;
+		}
+
+		// Cells never change row, and retained widgets keep their cell and values.
+		var cellsOk = _.every( _.keys( b.cells ), function ( cellCid ) {
+			return ! a.cells[ cellCid ] || a.cells[ cellCid ].row === b.cells[ cellCid ].row;
+		} );
+		var widgetsOk = _.every( _.keys( b.widgets ), function ( widgetCid ) {
+			var before = a.widgets[ widgetCid ];
+			var cellOf = function ( indexed ) {
+				return _.find( _.keys( indexed.cells ), function ( cellCid ) {
+					return _.contains( indexed.cells[ cellCid ].widgets, widgetCid );
+				} );
+			};
+
+			return ! before || ( cellOf( a ) === cellOf( b ) && same( omitInfo( before, [ 'grid', 'cell', 'id' ].concat( idKeys( a, b, widgetCid ) ) ), omitInfo( b.widgets[ widgetCid ], [ 'grid', 'cell', 'id' ].concat( idKeys( a, b, widgetCid ) ) ) ) );
+		} );
+		if ( ! cellsOk || ! widgetsOk ) {
+			return null;
+		}
+
+		var out = {
+			addedRows: _.difference( b.rowOrder, a.rowOrder ),
+			removedRows: _.difference( a.rowOrder, b.rowOrder ),
+			addedWidgets: _.difference( _.keys( b.widgets ), _.keys( a.widgets ) ),
+			removedWidgets: _.difference( _.keys( a.widgets ), _.keys( b.widgets ) ),
+			before: positionsOf( a ),
+			after: positionsOf( b ),
+		};
+		if ( ! out.addedRows.length && ! out.removedRows.length && ! out.addedWidgets.length && ! out.removedWidgets.length ) {
+			return null;
+		}
+
+		// Layout order, as the data lists them.
+		var order = function ( cids, indexed ) {
+			var all = _.flatten( _.map( indexed.rowOrder, function ( rowCid ) {
+				return _.flatten( _.map( indexed.rows[ rowCid ].cells, function ( cellCid ) {
+					return indexed.cells[ cellCid ].widgets;
+				} ) );
+			} ) );
+
+			return _.filter( all, function ( cid ) {
+				return _.contains( cids, cid );
+			} );
+		};
+		out.addedWidgets = order( out.addedWidgets, b );
+		out.removedWidgets = order( out.removedWidgets, a );
+		out.affected = out.removedWidgets.slice();
+		_.each( order( _.keys( b.widgets ), b ), function ( cid ) {
+			if ( a.widgets[ cid ] && ! same( out.before.widgets[ cid ], out.after.widgets[ cid ] ) ) {
+				out.affected.push( cid );
+			}
+		} );
+
+		return out;
+	},
+
+	/**
 	 * The patch from the preview of `prev` to the preview of `next`. Null means a full reload.
 	 *
 	 * @param {Object} prev Snapshot the preview shows.
 	 * @param {Object} next Snapshot of the builder now.
-	 * @return {null|{ rowOrder: string[], cells: Object, weights: Object }}
+	 * @return {null|{ rowOrder: string[], cells: Object, weights: Object, reordered: boolean }} `reordered` is true when a
+	 *         row or a widget changed place, false for a change of weights alone.
 	 */
 	plan: function ( prev, next ) {
 		var a = index( prev );
@@ -3052,8 +3293,9 @@ module.exports = {
 			return null;
 		}
 
-		var ops = { rowOrder: b.rowOrder.slice(), cells: {}, weights: {} };
+		var ops = { rowOrder: b.rowOrder.slice(), cells: {}, weights: {}, reordered: false };
 		var changed = ! same( a.rowOrder, b.rowOrder );
+		ops.reordered = changed;
 
 		var cellsOk = _.every( _.keys( b.cells ), function ( cid ) {
 			var before = a.cells[ cid ];
@@ -3078,6 +3320,7 @@ module.exports = {
 				ops.cells[ cid ] = after.widgets.slice();
 				if ( ! same( before.widgets, after.widgets ) ) {
 					changed = true;
+					ops.reordered = true;
 				}
 			}
 
@@ -3096,8 +3339,9 @@ module.exports = {
 		var widgetsSame = _.every( _.keys( b.widgets ), function ( cid ) {
 			var before = copy( a.widgets[ cid ] );
 			var after = copy( b.widgets[ cid ] );
-			before.panels_info = without( before.panels_info, [ 'grid', 'cell', 'id' ] );
-			after.panels_info = without( after.panels_info, [ 'grid', 'cell', 'id' ] );
+			var skip = [ 'grid', 'cell', 'id' ].concat( idKeys( a, b, cid ) );
+			before.panels_info = without( before.panels_info, skip );
+			after.panels_info = without( after.panels_info, skip );
 
 			return same( before, after );
 		} );
@@ -3112,6 +3356,439 @@ module.exports = {
 
 },{}],15:[function(require,module,exports){
 /**
+ * DOM helpers for adding and removing widgets and rows in the Live Editor preview without a reload.
+ *
+ * The server numbers every row, cell and widget by position (`pg-{post}-{row}`, `pgc-{post}-{row}-{cell}`,
+ * `panel-{post}-{row}-{cell}-{widget}`, the flat `data-index`) and writes position classes (first and last
+ * child, empty cell, style wrapper classes). A change that adds or removes entities renumbers every entity
+ * after it, so syncStructure() finds the entities by their old position ids first, changes the tree through
+ * the elements it holds, and then gives each retained entity the attributes the new render has.
+ *
+ * `change` is the result of liveEditorPatch.structureChange(): the cids of the added and removed rows and
+ * widgets and, for the snapshot the preview shows (`before`) and the new one (`after`), where the server
+ * numbers each row, cell and widget.
+ */
+
+// The attributes the server derives from position.
+var POSITION_ATTRIBUTES = [ 'id', 'class', 'data-index' ];
+
+// Classes the Live Editor adds to a preview widget on hover.
+var EDITOR_CLASSES = [ 'so-panels-faded', 'so-panels-highlighted' ];
+
+// The classes of the elements the renderer itself prints for a row and its cells.
+var ROW_CLASSES = [ 'panel-grid', 'panel-row-style', 'panel-grid-cell', 'panel-cell-style', 'panel-background-overlay', 'so-panels-full-wrapper', 'so-panels-background-alt' ];
+
+// The style wrappers between a row, cell or widget element and what it holds.
+var WRAPPER_CLASSES = [ 'panel-row-style', 'panel-cell-style', 'panel-widget-style' ];
+
+var postIdOf = function ( wrapper ) {
+	return String( wrapper.id ).replace( /^pl-/, '' );
+};
+
+var rowId = function ( post, position ) {
+	return 'pg-' + post + '-' + position;
+};
+
+var cellId = function ( post, position ) {
+	return 'pgc-' + post + '-' + position.row + '-' + position.cell;
+};
+
+var widgetId = function ( post, position ) {
+	return 'panel-' + post + '-' + position.row + '-' + position.cell + '-' + position.widget;
+};
+
+/**
+ * The elements under a layout wrapper by id, so a repeated id is seen.
+ */
+var idsIn = function ( wrapper ) {
+	var found = {};
+
+	Array.prototype.forEach.call( wrapper.querySelectorAll( '[id]' ), function ( el ) {
+		( found[ el.id ] = found[ el.id ] || [] ).push( el );
+	} );
+
+	return found;
+};
+
+var one = function ( found, id ) {
+	if ( ! found[ id ] || found[ id ].length !== 1 ) {
+		throw new Error( 'The element ' + id + ' is missing or not unique.' );
+	}
+
+	return found[ id ][ 0 ];
+};
+
+/**
+ * Every row, cell and widget element of a snapshot's positions, by cid, found by id in a layout wrapper.
+ */
+var resolve = function ( wrapper, positions ) {
+	var post = postIdOf( wrapper ),
+		found = idsIn( wrapper ),
+		out = { rows: {}, cells: {}, widgets: {} };
+
+	Object.keys( positions.rows ).forEach( function ( cid ) {
+		out.rows[ cid ] = one( found, rowId( post, positions.rows[ cid ] ) );
+	} );
+	Object.keys( positions.cells ).forEach( function ( cid ) {
+		out.cells[ cid ] = one( found, cellId( post, positions.cells[ cid ] ) );
+	} );
+	Object.keys( positions.widgets ).forEach( function ( cid ) {
+		out.widgets[ cid ] = one( found, widgetId( post, positions.widgets[ cid ] ) );
+	} );
+
+	return out;
+};
+
+var wrapperChild = function ( el ) {
+	return Array.prototype.find.call( el.children, function ( child ) {
+		return WRAPPER_CLASSES.some( function ( name ) {
+			return child.classList.contains( name );
+		} );
+	} ) || null;
+};
+
+/**
+ * Give an element, and the style wrappers inside it, the position attributes of the same element in the new
+ * render. The editor's hover classes stay.
+ */
+var syncAttributes = function ( live, served ) {
+	var keep = EDITOR_CLASSES.filter( function ( name ) {
+		return live.classList.contains( name );
+	} );
+
+	POSITION_ATTRIBUTES.forEach( function ( name ) {
+		if ( served.hasAttribute( name ) ) {
+			live.setAttribute( name, served.getAttribute( name ) );
+		} else {
+			live.removeAttribute( name );
+		}
+	} );
+	keep.forEach( function ( name ) {
+		live.classList.add( name );
+	} );
+
+	var liveWrapper = wrapperChild( live ),
+		servedWrapper = wrapperChild( served );
+	if ( !! liveWrapper !== !! servedWrapper ) {
+		throw new Error( 'The style wrappers differ at ' + live.id + '.' );
+	}
+	if ( liveWrapper ) {
+		syncAttributes( liveWrapper, servedWrapper );
+	}
+};
+
+/**
+ * The server-rendered `style` attribute values of an element and what it holds, each with the child-index path
+ * of the element that carries it, in document order. The cell and widget elements of the snapshot (`entities`)
+ * inside a row or cell are other entities: they are left out unless `whole` is true.
+ */
+var inlineStyles = function ( el, whole, entities ) {
+	var out = [];
+
+	var walk = function ( node, path ) {
+		if ( node.hasAttribute( 'style' ) ) {
+			out.push( path + ':' + node.getAttribute( 'style' ) );
+		}
+		Array.prototype.forEach.call( node.children, function ( child, i ) {
+			if ( whole || entities.indexOf( child ) === -1 ) {
+				walk( child, path + '/' + i );
+			}
+		} );
+	};
+	walk( el, '' );
+
+	return out;
+};
+
+var retained = function ( before, after ) {
+	return Object.keys( before ).filter( function ( cid ) {
+		return Object.prototype.hasOwnProperty.call( after, cid );
+	} );
+};
+
+module.exports = {
+
+	/**
+	 * The layout wrapper as markup, without what the Live Editor and scripts add: the highlight classes and
+	 * inline style attributes (the cursor, stretched rows, widget scripts that size on load and resize).
+	 *
+	 * @param {Element} wrapper
+	 * @return {string}
+	 */
+	normalisedWrapper: function ( wrapper ) {
+		var copy = wrapper.cloneNode( true );
+
+		[ copy ].concat( Array.prototype.slice.call( copy.querySelectorAll( '*' ) ) ).forEach( function ( el ) {
+			EDITOR_CLASSES.forEach( function ( name ) {
+				el.classList.remove( name );
+			} );
+			if ( el.hasAttribute( 'class' ) && ! el.getAttribute( 'class' ) ) {
+				el.removeAttribute( 'class' );
+			}
+
+			// Inline sizes are written by scripts (stretch, sliders, editor cursor); they re-measure on resize.
+			el.removeAttribute( 'style' );
+		} );
+
+		return copy.outerHTML;
+	},
+
+	/**
+	 * The row and widget elements the change adds, as they are in the new render. Throws when one is missing.
+	 *
+	 * @param {Element} afterWrapper The layout wrapper of the new render.
+	 * @param {Object} change
+	 * @return {{ rows: Element[], widgets: Element[] }} `widgets` holds only the added widgets of retained rows.
+	 */
+	addedElements: function ( afterWrapper, change ) {
+		var served = resolve( afterWrapper, change.after ),
+			addedRows = change.addedRows;
+
+		return {
+			rows: addedRows.map( function ( cid ) {
+				return served.rows[ cid ];
+			} ),
+			widgets: change.addedWidgets.filter( function ( cid ) {
+				return addedRows.indexOf( rowCidOf( change, cid ) ) === -1;
+			} ).map( function ( cid ) {
+				return served.widgets[ cid ];
+			} ),
+		};
+	},
+
+	/**
+	 * True when an added row holds markup the renderer does not print itself: output of a row or cell filter, which
+	 * a script on the page may set up on document load. Widgets are looked at on their own.
+	 *
+	 * @param {Element} afterWrapper The layout wrapper of the new render.
+	 * @param {Object} change
+	 * @return {boolean}
+	 */
+	unexpectedRowMarkup: function ( afterWrapper, change ) {
+		var served = resolve( afterWrapper, change.after ),
+			widgets = Object.keys( served.widgets ).map( function ( cid ) {
+				return served.widgets[ cid ];
+			} );
+
+		var unexpected = function ( node ) {
+			if ( widgets.indexOf( node ) !== -1 ) {
+				return false;
+			}
+
+			// The renderer prints divs with these classes only.
+			return node.tagName !== 'DIV' || ! ROW_CLASSES.some( function ( name ) {
+				return node.classList.contains( name );
+			} ) || Array.prototype.some.call( node.children, unexpected );
+		};
+
+		return change.addedRows.some( function ( cid ) {
+			return unexpected( served.rows[ cid ] );
+		} );
+	},
+
+	/**
+	 * The row and widget elements the change removes, as they are in the response for the data the preview shows.
+	 *
+	 * @param {Element} beforeWrapper Layout wrapper of the response for the data the preview shows.
+	 * @param {Object} change
+	 * @return {Element[]}
+	 */
+	removedElements: function ( beforeWrapper, change ) {
+		var before = resolve( beforeWrapper, change.before );
+
+		return change.removedRows.map( function ( cid ) {
+			return before.rows[ cid ];
+		} ).concat( change.removedWidgets.map( function ( cid ) {
+			return before.widgets[ cid ];
+		} ) );
+	},
+
+	/**
+	 * The retained rows, cells and widgets of the preview whose number changes, as they are in the response for the
+	 * data the preview shows: the elements a fresh load would create again at their new number.
+	 *
+	 * @param {Element} beforeWrapper Layout wrapper of the response for the data the preview shows.
+	 * @param {Object} change
+	 * @return {Element[]}
+	 */
+	renumberedElements: function ( beforeWrapper, change ) {
+		var before = resolve( beforeWrapper, change.before ),
+			out = [];
+
+		retained( before.rows, change.after.rows ).forEach( function ( cid ) {
+			if ( change.before.rows[ cid ] !== change.after.rows[ cid ] ) {
+				out.push( before.rows[ cid ] );
+			}
+		} );
+		retained( before.cells, change.after.cells ).forEach( function ( cid ) {
+			if ( JSON.stringify( change.before.cells[ cid ] ) !== JSON.stringify( change.after.cells[ cid ] ) ) {
+				out.push( before.cells[ cid ] );
+			}
+		} );
+		change.affected.forEach( function ( cid ) {
+			if ( before.widgets[ cid ] && Object.prototype.hasOwnProperty.call( change.after.widgets, cid ) ) {
+				out.push( before.widgets[ cid ] );
+			}
+		} );
+
+		return out;
+	},
+
+	/**
+	 * True when the server rendered another inline `style` attribute for a retained row, cell or widget in the
+	 * two responses. A widget compares its whole subtree; a row or cell compares itself and its style
+	 * wrappers. Renderer and widget filters can put position-dependent inline styles anywhere, and the
+	 * normalised wrapper ignores inline styles because scripts write them in the live preview, so this
+	 * reads the two server responses.
+	 *
+	 * @param {Element} beforeWrapper Layout wrapper of the response for the data the preview shows.
+	 * @param {Element} afterWrapper Layout wrapper of the response for the new data.
+	 * @param {Object} change
+	 * @return {boolean}
+	 */
+	serverStylesDiffer: function ( beforeWrapper, afterWrapper, change ) {
+		var before = resolve( beforeWrapper, change.before ),
+			after = resolve( afterWrapper, change.after );
+
+		var entities = function ( resolved ) {
+			return Object.keys( resolved.cells ).map( function ( cid ) {
+				return resolved.cells[ cid ];
+			} ).concat( Object.keys( resolved.widgets ).map( function ( cid ) {
+				return resolved.widgets[ cid ];
+			} ) );
+		};
+		var beforeEntities = entities( before ),
+			afterEntities = entities( after );
+
+		var differ = function ( group, whole ) {
+			return retained( before[ group ], after[ group ] ).some( function ( cid ) {
+				return JSON.stringify( inlineStyles( before[ group ][ cid ], whole, beforeEntities ) ) !== JSON.stringify( inlineStyles( after[ group ][ cid ], whole, afterEntities ) );
+			} );
+		};
+
+		// What the layout wrapper holds besides the rows (filters on the content before and after the rows).
+		var rowEls = function ( resolved ) {
+			return Object.keys( resolved.rows ).map( function ( cid ) {
+				return resolved.rows[ cid ];
+			} );
+		};
+		var wrapperDiffers = JSON.stringify( inlineStyles( beforeWrapper, false, rowEls( before ) ) ) !== JSON.stringify( inlineStyles( afterWrapper, false, rowEls( after ) ) );
+
+		return wrapperDiffers || differ( 'rows', false ) || differ( 'cells', false ) || differ( 'widgets', true );
+	},
+
+	/**
+	 * Add and remove the rows and widgets of `change` in a layout wrapper, then give every retained row, cell
+	 * and widget the position attributes of the new render. Run it on a clone of the live wrapper first; it
+	 * throws when an element is missing or the markup is not what it expects, and the caller reloads.
+	 *
+	 * Phase 1 finds every element by its old position id, inside the wrapper it is given. Phase 2 changes the
+	 * tree through those elements only: a middle insert gives the new element the old id of the next one, so an
+	 * id lookup after the first change would find the wrong element.
+	 *
+	 * @param {Element} wrapper The layout wrapper to change (the live one, or a clone of it).
+	 * @param {Element} afterWrapper The layout wrapper of the render of the new data.
+	 * @param {Object} change liveEditorPatch.structureChange()
+	 */
+	syncStructure: function ( wrapper, afterWrapper, change ) {
+		var live = resolve( wrapper, change.before ),
+			served = resolve( afterWrapper, change.after ),
+			doc = wrapper.ownerDocument,
+			rowAt = function ( cid ) {
+				return change.after.rows[ cid ];
+			},
+			afterRows = Object.keys( change.after.rows ).sort( function ( a, b ) {
+				return rowAt( a ) - rowAt( b );
+			} );
+
+		// Removed widgets and rows.
+		change.removedWidgets.forEach( function ( cid ) {
+			live.widgets[ cid ].parentNode.removeChild( live.widgets[ cid ] );
+		} );
+		change.removedRows.forEach( function ( cid ) {
+			live.rows[ cid ].parentNode.removeChild( live.rows[ cid ] );
+		} );
+
+		// Added rows, before the next retained row. The last row is retained, so there is one.
+		change.addedRows.slice().sort( function ( a, b ) {
+			return rowAt( a ) - rowAt( b );
+		} ).forEach( function ( cid ) {
+			var next = afterRows.slice( afterRows.indexOf( cid ) + 1 ).filter( function ( other ) {
+				return Object.prototype.hasOwnProperty.call( live.rows, other );
+			} )[ 0 ];
+			if ( ! next ) {
+				throw new Error( 'There is no row to insert before.' );
+			}
+
+			live.rows[ next ].parentNode.insertBefore( doc.importNode( served.rows[ cid ], true ), live.rows[ next ] );
+		} );
+
+		// Added widgets of retained rows, next to a retained widget of the same cell.
+		var present = {};
+		Object.keys( live.widgets ).forEach( function ( cid ) {
+			if ( Object.prototype.hasOwnProperty.call( change.after.widgets, cid ) ) {
+				present[ cid ] = live.widgets[ cid ];
+			}
+		} );
+
+		var inCell = function ( position ) {
+			return Object.keys( change.after.widgets ).filter( function ( cid ) {
+				var other = change.after.widgets[ cid ];
+
+				return other.row === position.row && other.cell === position.cell;
+			} ).sort( function ( a, b ) {
+				return change.after.widgets[ a ].widget - change.after.widgets[ b ].widget;
+			} );
+		};
+
+		change.addedWidgets.forEach( function ( cid ) {
+			var position = change.after.widgets[ cid ];
+			if ( change.addedRows.indexOf( rowCidOf( change, cid ) ) !== -1 ) {
+				return;
+			}
+
+			var list = inCell( position ),
+				at = list.indexOf( cid ),
+				node = doc.importNode( served.widgets[ cid ], true ),
+				earlier = list.slice( 0, at ).filter( function ( other ) {
+					return !! present[ other ];
+				} ).pop(),
+				later = list.slice( at + 1 ).filter( function ( other ) {
+					return !! present[ other ];
+				} )[ 0 ];
+
+			if ( earlier ) {
+				present[ earlier ].parentNode.insertBefore( node, present[ earlier ].nextSibling );
+			} else if ( later ) {
+				present[ later ].parentNode.insertBefore( node, present[ later ] );
+			} else {
+				throw new Error( 'There is no widget to insert next to.' );
+			}
+			present[ cid ] = node;
+		} );
+
+		// The retained rows, cells and widgets take the position attributes of the new render.
+		[ 'rows', 'cells', 'widgets' ].forEach( function ( group ) {
+			retained( live[ group ], served[ group ] ).forEach( function ( cid ) {
+				syncAttributes( live[ group ][ cid ], served[ group ][ cid ] );
+			} );
+		} );
+	},
+};
+
+/**
+ * The cid of the row an added widget is in, in the new snapshot.
+ */
+function rowCidOf( change, widgetCid ) {
+	var row = change.after.widgets[ widgetCid ].row;
+
+	return Object.keys( change.after.rows ).filter( function ( cid ) {
+		return change.after.rows[ cid ] === row;
+	} )[ 0 ];
+}
+
+},{}],16:[function(require,module,exports){
+/**
  * Helpers that decide when the Live Editor may replace one edited widget in the preview instead of
  * reloading it.
  *
@@ -3123,6 +3800,9 @@ module.exports = {
 // The positional id of a widget wrapper: panel-{postId}-{row}-{cell}-{widget}.
 var TARGET_ID = /^panel-\d+-\d+-\d+-\d+$/;
 
+// The id prefix of the layout CSS blocks Page Builder prints.
+var LAYOUT_STYLE_PREFIX = 'siteorigin-panels-layouts-';
+
 // Replaces the target in a shell, so two shells compare everything but the target.
 var PLACEHOLDER = 'so-live-editor-swap-target';
 
@@ -3132,12 +3812,15 @@ var PLACEHOLDER = 'so-live-editor-swap-target';
  * - media and embeds (iframe, video, audio, object, embed, and wp-embed / wp-block-embed classes): their
  *   players and sizing are set up by scripts on document load (MediaElement, wp-embed.js);
  * - noscript and template: DOMParser parses with scripting off, so noscript content becomes live markup and
- *   a declarative shadow root is not attached.
+ *   a declarative shadow root is not attached;
+ * - a parallax background (data-siteorigin-parallax): its script starts it on document load.
  * A later opt-in (for example a Widgets Bundle widget with its own setup) can extend these lists.
  */
 var documentSetupMarkup = {
 	tags: [ 'script', 'iframe', 'video', 'audio', 'object', 'embed', 'noscript', 'template' ],
 	classPrefixes: [ 'wp-embed', 'wp-block-embed' ],
+	// Set up by a script on document load (the parallax of a row or cell background).
+	attributes: [ 'data-siteorigin-parallax' ],
 };
 
 // A line, or a paragraph, that holds only a URL: WordPress replaces it with an embed (WP_Embed::autoembed()).
@@ -3213,6 +3896,12 @@ module.exports = {
 		return nodes.some( function ( node ) {
 			var tag = String( node.tagName || '' ).toLowerCase();
 			if ( documentSetupMarkup.tags.indexOf( tag ) !== -1 ) {
+				return true;
+			}
+
+			if ( typeof node.hasAttribute === 'function' && documentSetupMarkup.attributes.some( function ( name ) {
+				return node.hasAttribute( name );
+			} ) ) {
 				return true;
 			}
 
@@ -3318,6 +4007,106 @@ module.exports = {
 	},
 
 	/**
+	 * The key of a Page Builder layout style block: its id (`siteorigin-panels-layouts-head`, `-footer`,
+	 * `-footer-2`), or for a `style.panels-style` block `panels-style-{post id}`. Null for any other element.
+	 *
+	 * @param {Element} style A style element.
+	 * @return {string|null}
+	 */
+	styleKey: function ( style ) {
+		var id = style.getAttribute( 'id' ) || '';
+
+		if ( id.indexOf( LAYOUT_STYLE_PREFIX ) === 0 ) {
+			return id;
+		}
+
+		if ( style.classList.contains( 'panels-style' ) && style.hasAttribute( 'data-panels-style-for-post' ) ) {
+			return 'panels-style-' + style.getAttribute( 'data-panels-style-for-post' );
+		}
+
+		return null;
+	},
+
+	/**
+	 * The layout style blocks of a parsed response, and the document with their text blanked, so two
+	 * responses compare equal when they differ only in the layout CSS. A block is keyed by its id
+	 * (`siteorigin-panels-layouts-head`, `-footer`, `-footer-2`), or for a `style.panels-style` block by
+	 * `panels-style-{post id}`.
+	 *
+	 * @param {Document} doc A parsed response.
+	 * @param {string} [emptyId] The id of an element whose contents are left out of the shell too (the layout wrapper,
+	 *        for a change that adds or removes what it holds).
+	 * @return {null|{ styles: Array, shell: string }} Null when there is no document, or no unique element with `emptyId`.
+	 */
+	layoutStyles: function ( doc, emptyId ) {
+		if ( ! doc || ! doc.documentElement ) {
+			return null;
+		}
+
+		var copy = doc.documentElement.cloneNode( true );
+		if ( emptyId !== undefined ) {
+			var holders = copy.querySelectorAll( '[id="' + emptyId + '"]' );
+			if ( holders.length !== 1 ) {
+				return null;
+			}
+			holders[0].textContent = '';
+		}
+		var styles = [];
+		Array.prototype.forEach.call( copy.querySelectorAll( 'style' ), function ( style ) {
+			var key = module.exports.styleKey( style );
+
+			if ( key ) {
+				styles.push( { key: key, text: style.textContent } );
+				style.textContent = '';
+			}
+		} );
+
+		var doctype = doc.doctype ? '<!DOCTYPE ' + doc.doctype.name + '>' : '';
+
+		return { styles: styles, shell: doctype + copy.outerHTML };
+	},
+
+	/**
+	 * Pair the style blocks of two responses by key.
+	 *
+	 * @param {Array} before Blocks { key, text } of the first response.
+	 * @param {Array} after Blocks of the second response.
+	 * @return {null|Array} { key, before, after } in the first response's order. Null when there is no block,
+	 *         a key is repeated, or the two responses do not hold the same keys.
+	 */
+	pairStyles: function ( before, after ) {
+		if ( ! Array.isArray( before ) || ! Array.isArray( after ) || ! before.length || before.length !== after.length ) {
+			return null;
+		}
+
+		var unique = function ( list ) {
+			return list.every( function ( item, i ) {
+				return list.findIndex( function ( other ) {
+					return other.key === item.key;
+				} ) === i;
+			} );
+		};
+		if ( ! unique( before ) || ! unique( after ) ) {
+			return null;
+		}
+
+		var pairs = [];
+		var ok = before.every( function ( item ) {
+			var match = after.find( function ( other ) {
+				return other.key === item.key;
+			} );
+			if ( ! match ) {
+				return false;
+			}
+			pairs.push( { key: item.key, before: item.text, after: match.text } );
+
+			return true;
+		} );
+
+		return ok ? pairs : null;
+	},
+
+	/**
 	 * The parsed target element. Null when it is missing, not unique, or is or holds markup a swap cannot
 	 * reproduce (needsDocumentSetup(): scripts, media, embeds, noscript, template).
 	 *
@@ -3335,7 +4124,7 @@ module.exports = {
 	},
 };
 
-},{}],16:[function(require,module,exports){
+},{}],17:[function(require,module,exports){
 module.exports = {
 	/**
 	 * Lock window scrolling for the main overlay
@@ -3382,7 +4171,7 @@ module.exports = {
 	},
 };
 
-},{}],17:[function(require,module,exports){
+},{}],18:[function(require,module,exports){
 /*
 This is a modified version of https://github.com/underdogio/backbone-serialize/
 */
@@ -3493,7 +4282,7 @@ module.exports = {
 	}
 };
 
-},{}],18:[function(require,module,exports){
+},{}],19:[function(require,module,exports){
 module.exports = {
 
 	generateUUID: function(){
@@ -3737,7 +4526,7 @@ module.exports = {
 
 }
 
-},{}],19:[function(require,module,exports){
+},{}],20:[function(require,module,exports){
 /* global _, jQuery, panels */
 
 var panels = window.panels, $ = jQuery;
@@ -3800,6 +4589,14 @@ module.exports = function ( config, force ) {
 			builderView.setDialogParents( panelsOptions.loc.layout_widget, dialog );
 		}
 
+		// Pane widgets that JSON-encode an empty pane render `""`, which holds no
+		// layout: treat exactly that value as an empty field. Anything else loads
+		// or fails as usual. setDataField() reads the first match, so only it is checked.
+		var $dataField = $$.find( 'input.panels-data' );
+		if ( $dataField.first().val() === '""' ) {
+			$dataField.first().val( '' );
+		}
+
 		// Basic setup for the builder
 		var isWidget = Boolean( $$.closest( '.widget-content' ).length );
 		builderView
@@ -3809,7 +4606,7 @@ module.exports = function ( config, force ) {
 				dialog: isWidget || $$.data('mode') === 'dialog',
 				type: $$.data( 'type' )
 			} )
-			.setDataField( $$.find( 'input.panels-data' ) );
+			.setDataField( $dataField );
 
 		if ( isWidget || $$.data('mode') === 'dialog' ) {
 			// Set up the dialog opening
@@ -3830,7 +4627,7 @@ module.exports = function ( config, force ) {
 	} );
 };
 
-},{}],20:[function(require,module,exports){
+},{}],21:[function(require,module,exports){
 /**
  * Everything we need for SiteOrigin Page Builder.
  *
@@ -3857,6 +4654,7 @@ panels.helpers.pageScroll = require( './helpers/page-scroll' );
 panels.helpers.accessibility = require( './helpers/accessibility' );
 panels.helpers.liveEditorPatch = require( './helpers/live-editor-patch' );
 panels.helpers.liveEditorSwap = require( './helpers/live-editor-swap' );
+panels.helpers.liveEditorStructure = require( './helpers/live-editor-structure' );
 
 // The models
 panels.model = {};
@@ -4034,7 +4832,7 @@ if ( typeof window.wp.autosave !== 'undefined' && jQuery( '#siteorigin-panels-me
 	} );
 }
 
-},{"./collection/cells":1,"./collection/history-entries":2,"./collection/rows":3,"./collection/widgets":4,"./dialog/builder":5,"./dialog/history":6,"./dialog/prebuilt":7,"./dialog/row":8,"./dialog/widget":9,"./dialog/widgets":10,"./helpers/accessibility":11,"./helpers/clipboard":12,"./helpers/editor":13,"./helpers/live-editor-patch":14,"./helpers/live-editor-swap":15,"./helpers/page-scroll":16,"./helpers/serialize":17,"./helpers/utils":18,"./jquery/setup-builder-widget":19,"./model/builder":21,"./model/cell":22,"./model/history-entry":23,"./model/row":24,"./model/widget":25,"./utils/menu":26,"./view/builder":27,"./view/cell":28,"./view/dialog":29,"./view/live-editor":30,"./view/row":31,"./view/styles":32,"./view/widget":33}],21:[function(require,module,exports){
+},{"./collection/cells":1,"./collection/history-entries":2,"./collection/rows":3,"./collection/widgets":4,"./dialog/builder":5,"./dialog/history":6,"./dialog/prebuilt":7,"./dialog/row":8,"./dialog/widget":9,"./dialog/widgets":10,"./helpers/accessibility":11,"./helpers/clipboard":12,"./helpers/editor":13,"./helpers/live-editor-patch":14,"./helpers/live-editor-structure":15,"./helpers/live-editor-swap":16,"./helpers/page-scroll":17,"./helpers/serialize":18,"./helpers/utils":19,"./jquery/setup-builder-widget":20,"./model/builder":22,"./model/cell":23,"./model/history-entry":24,"./model/row":25,"./model/widget":26,"./utils/menu":27,"./view/builder":28,"./view/cell":29,"./view/dialog":30,"./view/live-editor":31,"./view/row":32,"./view/styles":33,"./view/widget":34}],22:[function(require,module,exports){
 module.exports = Backbone.Model.extend({
 	layoutPosition: {
 		BEFORE: 'before',
@@ -4665,7 +5463,7 @@ module.exports = Backbone.Model.extend({
 	}
 } );
 
-},{}],22:[function(require,module,exports){
+},{}],23:[function(require,module,exports){
 module.exports = Backbone.Model.extend( {
 	/* A collection of widgets */
 	widgets: {},
@@ -4726,7 +5524,7 @@ module.exports = Backbone.Model.extend( {
 
 } );
 
-},{}],23:[function(require,module,exports){
+},{}],24:[function(require,module,exports){
 module.exports = Backbone.Model.extend( {
 	defaults: {
 		text: '',
@@ -4736,7 +5534,7 @@ module.exports = Backbone.Model.extend( {
 	}
 } );
 
-},{}],24:[function(require,module,exports){
+},{}],25:[function(require,module,exports){
 module.exports = Backbone.Model.extend( {
 	/* The builder model */
 	builder: null,
@@ -4864,7 +5662,7 @@ module.exports = Backbone.Model.extend( {
 	}
 } );
 
-},{}],25:[function(require,module,exports){
+},{}],26:[function(require,module,exports){
 /**
  * Model for an instance of a widget
  */
@@ -5144,7 +5942,7 @@ module.exports = Backbone.Model.extend( {
 
 } );
 
-},{}],26:[function(require,module,exports){
+},{}],27:[function(require,module,exports){
 var panels = window.panels, $ = jQuery;
 
 module.exports = Backbone.View.extend( {
@@ -5665,7 +6463,7 @@ module.exports = Backbone.View.extend( {
 
 } );
 
-},{}],27:[function(require,module,exports){
+},{}],28:[function(require,module,exports){
 var panels = window.panels, $ = jQuery;
 
 module.exports = Backbone.View.extend( {
@@ -6838,7 +7636,7 @@ module.exports = Backbone.View.extend( {
 	},
 } );
 
-},{}],28:[function(require,module,exports){
+},{}],29:[function(require,module,exports){
 var panels = window.panels, $ = jQuery;
 
 module.exports = Backbone.View.extend( {
@@ -7247,7 +8045,7 @@ module.exports = Backbone.View.extend( {
 	}
 } );
 
-},{}],29:[function(require,module,exports){
+},{}],30:[function(require,module,exports){
 var panels = window.panels, $ = jQuery;
 
 module.exports = Backbone.View.extend( {
@@ -7929,7 +8727,7 @@ module.exports = Backbone.View.extend( {
 	
 } );
 
-},{}],30:[function(require,module,exports){
+},{}],31:[function(require,module,exports){
 var panels = window.panels, $ = jQuery;
 
 /**
@@ -7958,6 +8756,7 @@ module.exports = Backbone.View.extend( {
 	previewFrameId: 1,
 
 	previewUrl: null,
+	previewListeners: [],
 	previewIframe: null,
 
 	// How long a preview may take to load before the error panel shows (ms). panelsOptions.live_editor_preview_timeout overrides it.
@@ -7980,6 +8779,22 @@ module.exports = Backbone.View.extend( {
 	// True after a move or resize was patched into the preview (positional ids are stale). Only
 	// refreshPreview() resets it. A single-widget swap needs it false.
 	previewPatched: false,
+
+	// True after a row or widget was moved in the preview (a resize alone does not set it). The layout CSS
+	// selects by position id, so CSS from a fresh render no longer matches. Only refreshPreview() resets it.
+	previewReordered: false,
+
+	// Increased by every change made in place (move, resize, swap, style update), so a request that started
+	// earlier does not overwrite a later change. The layout CSS last installed in the preview, by block key.
+	previewRevision: 0,
+	installedCss: null,
+
+	// The style and stylesheet link elements of the preview in document order when it became ready: the
+	// cascade order the layout CSS was written for.
+	installedOwners: null,
+
+	// How long a style update waits for the two preview responses before it reloads, in milliseconds.
+	styleTimeout: 15000,
 
 	// The single-widget swap in flight ({ controller, generation }), and the last swapped-in response
 	// ({ dataJson, text }), reused as the "before" render of the next swap.
@@ -8229,6 +9044,16 @@ module.exports = Backbone.View.extend( {
 			return this;
 		}
 
+		// A style edit replaces the layout CSS, when a reload would change nothing else.
+		if ( this.stylePreview( newData ) ) {
+			return this;
+		}
+
+		// Adding or removing widgets or rows changes the preview in place, when a reload would change nothing else.
+		if ( this.structurePreview( newData ) ) {
+			return this;
+		}
+
 		// An edit to one allow-listed widget replaces only that widget, when a reload would change nothing else.
 		if ( this.swapPreview( newData ) ) {
 			return this;
@@ -8265,6 +9090,14 @@ module.exports = Backbone.View.extend( {
 		this.previewMap = null;
 		this.previewWidths = {};
 		this.previewPatched = false;
+		this.previewReordered = false;
+		_.each( this.previewListeners, function ( listener ) {
+			listener.off();
+		} );
+		this.previewListeners = [];
+		this.previewRevision++;
+		this.installedCss = null;
+		this.installedOwners = null;
 		this.swapCache = null;
 		this.abortSwap();
 
@@ -8588,6 +9421,8 @@ module.exports = Backbone.View.extend( {
 
 				// Map the preview before the binding below changes it.
 				thisView.previewMap = thisView.buildPreviewMap( thisView.readablePreviewDocument( this ) );
+					thisView.installedCss = thisView.previewMap ? thisView.layoutCss( thisView.previewMap.doc ) : null;
+					thisView.installedOwners = thisView.previewMap ? thisView.styleOwners( thisView.previewMap.doc ) : null;
 
 				// Lets find all the first level grids. This is to account for the Page Builder layout widget.
 				var layoutWrapper = $iframeContents.find( '#pl-' + thisView.builder.config.postId );
@@ -8650,10 +9485,11 @@ module.exports = Backbone.View.extend( {
 	 * inline (inline-styles writes position-dependent margins into each widget).
 	 *
 	 * @param {Document|null} doc The preview document.
+	 * @param {Object} [snapshot] The snapshot the document is checked against. Defaults to the one the preview shows.
 	 * @return {Object|null}
 	 */
-	buildPreviewMap: function ( doc ) {
-		var snap = this.previewSnapshot,
+	buildPreviewMap: function ( doc, snapshot ) {
+		var snap = snapshot || this.previewSnapshot,
 			postId = this.builder.config.postId;
 
 		if (
@@ -8751,6 +9587,63 @@ module.exports = Backbone.View.extend( {
 			this.readablePreviewDocument( this.previewIframe[0] ) === map.doc &&
 			! this.$( '.so-preview-overlay' ).is( ':visible' ) &&
 			! this.$( '.so-preview-error' ).hasClass( 'so-active' );
+	},
+
+	/**
+	 * Parse a preview response inertly: no scripts run and nothing loads.
+	 *
+	 * @param {string} text
+	 * @return {Document}
+	 */
+	parsePreview: function ( text ) {
+		return new window.DOMParser().parseFromString( text, 'text/html' );
+	},
+
+	/**
+	 * Send the request the preview iframe sends (same URL with its nonce, same fields, same encoding, same
+	 * cookies) with other layout data. Resolves to { text, doc } only for an HTML 200 response with no redirect
+	 * and no document policy.
+	 *
+	 * @param {Object} request this.previewRequest
+	 * @param {string} json The layout data, as JSON.
+	 * @param {AbortController|null} controller
+	 * @return {Promise}
+	 */
+	fetchPreviewDocument: function ( request, json, controller ) {
+		var swap = panels.helpers.liveEditorSwap,
+			parse = this.parsePreview;
+
+		return window.fetch( request.url, {
+			method: 'POST',
+			credentials: 'same-origin',
+			redirect: 'manual',
+			cache: 'no-store',
+			signal: controller ? controller.signal : undefined,
+			// The fields and the encoding of the preview form.
+			body: new window.URLSearchParams( {
+				live_editor_panels_data: json,
+				live_editor_post_ID: String( request.fields.live_editor_post_ID ),
+			} ),
+		} ).then( function ( response ) {
+			var type = String( response.headers.get( 'content-type' ) || '' ).toLowerCase();
+			if (
+				response.status !== 200 ||
+				response.redirected ||
+				response.type === 'opaqueredirect' ||
+				type.indexOf( 'text/html' ) !== 0
+			) {
+				throw new Error( 'The response is not a preview.' );
+			}
+
+			return response.text().then( function ( text ) {
+				var doc = parse( text );
+				if ( swap.hasDocumentPolicy( response.headers, doc ) ) {
+					throw new Error( 'The response has a document policy.' );
+				}
+
+				return { text: text, doc: doc };
+			} );
+		} );
 	},
 
 	/**
@@ -8856,41 +9749,9 @@ module.exports = Backbone.View.extend( {
 			isCurrent = function () {
 				return thisView.swapRequest === current && current.generation === thisView.previewGeneration;
 			},
-			parse = function ( text ) {
-				return new window.DOMParser().parseFromString( text, 'text/html' );
-			},
+			parse = this.parsePreview,
 			fetchPreview = function ( json ) {
-				return window.fetch( request.url, {
-					method: 'POST',
-					credentials: 'same-origin',
-					redirect: 'manual',
-					cache: 'no-store',
-					signal: controller ? controller.signal : undefined,
-					// The fields and the encoding of the preview form.
-					body: new window.URLSearchParams( {
-						live_editor_panels_data: json,
-						live_editor_post_ID: String( request.fields.live_editor_post_ID ),
-					} ),
-				} ).then( function ( response ) {
-					var type = String( response.headers.get( 'content-type' ) || '' ).toLowerCase();
-					if (
-						response.status !== 200 ||
-						response.redirected ||
-						response.type === 'opaqueredirect' ||
-						type.indexOf( 'text/html' ) !== 0
-					) {
-						throw new Error( 'The response is not a preview.' );
-					}
-
-					return response.text().then( function ( text ) {
-						var doc = parse( text );
-						if ( swap.hasDocumentPolicy( response.headers, doc ) ) {
-							throw new Error( 'The response has a document policy.' );
-						}
-
-						return { text: text, doc: doc };
-					} );
-				} );
+				return thisView.fetchPreviewDocument( request, json, controller );
 			},
 			cache = this.swapCache,
 			before = cache && cache.dataJson === prevJson ?
@@ -8924,8 +9785,13 @@ module.exports = Backbone.View.extend( {
 			thisView.disablePreviewLinks( $( node ) );
 			thisView.bindPreviewWidget( $( node ), $sidebarWidget );
 
+			// The widget can hold a style element: the recorded style owners are the ones the preview has now.
+			if ( thisView.installedOwners ) {
+				thisView.installedOwners = thisView.styleOwners( map.doc );
+			}
 			thisView.previewSnapshot = next;
 			thisView.swapCache = { dataJson: nextJson, text: results[1].text };
+			thisView.previewRevision++;
 
 			var previewWindow = thisView.previewIframe[0].contentWindow;
 			previewWindow.dispatchEvent( new previewWindow.Event( 'resize' ) );
@@ -8945,6 +9811,668 @@ module.exports = Backbone.View.extend( {
 			}
 
 			// Today's behaviour: reload with the builder's current data.
+			thisView.refreshPreview( thisView.builder.model.getPanelsData() );
+		} );
+
+		return true;
+	},
+
+	/**
+	 * The layout CSS of a preview document, by block key: { key: { el, text } }. Null when there is none or a
+	 * key is repeated.
+	 *
+	 * @param {Document} doc
+	 * @return {Object|null}
+	 */
+	layoutCss: function ( doc ) {
+		var swap = panels.helpers.liveEditorSwap,
+			found = {},
+			ok = true;
+
+		_.each( doc.querySelectorAll( 'style' ), function ( el ) {
+			var key = swap.styleKey( el );
+			if ( ! key ) {
+				return;
+			}
+			if ( _.has( found, key ) ) {
+				ok = false;
+			}
+			found[ key ] = { el: el, text: el.textContent };
+		} );
+
+		return ok && ! _.isEmpty( found ) ? found : null;
+	},
+
+	/**
+	 * The rules a style element holds, as text. A script can add or change rules through the CSS object model
+	 * without changing the element's text.
+	 *
+	 * @param {Element} el A style element.
+	 * @return {string|null} Null when the rules cannot be read.
+	 */
+	ruleText: function ( el ) {
+		try {
+			return el.sheet ? _.map( el.sheet.cssRules, function ( rule ) {
+				return rule.cssText;
+			} ).join( '\n' ) : null;
+		} catch ( e ) {
+			return null;
+		}
+	},
+
+	/**
+	 * The style elements and stylesheet links of a preview document, in document order, which is their cascade
+	 * order. The Live Editor's own width style element is left out.
+	 *
+	 * @param {Document} doc
+	 * @return {Element[]}
+	 */
+	styleOwners: function ( doc ) {
+		return _.filter( doc.querySelectorAll( 'style, link[rel~="stylesheet"]' ), function ( el ) {
+			return el.id !== 'so-live-editor-patch';
+		} );
+	},
+
+	/**
+	 * True when a style element in the preview still applies as the server printed it: the same attributes, the
+	 * same parent (head or body), the same neighbours (its place in the cascade), and a sheet that has not been
+	 * disabled by a script. The Live Editor's own width style element is not a neighbour.
+	 *
+	 * @param {Element} el The style element in the preview.
+	 * @param {Element} served The same style element in the server's response.
+	 * @return {boolean}
+	 */
+	styleApplies: function ( el, served ) {
+		var attributes = function ( node ) {
+				return _.map( node.attributes, function ( attribute ) {
+					return attribute.name + '=' + attribute.value;
+				} ).sort().join( '|' );
+			},
+			neighbour = function ( node, direction ) {
+				var other = node[ direction ];
+
+				while ( other && other.id === 'so-live-editor-patch' ) {
+					other = other[ direction ];
+				}
+
+				return other ? other.nodeName + '#' + other.id + '|' + ( other.getAttribute( 'href' ) || '' ) : '';
+			};
+
+		return !! served &&
+			!! el.sheet &&
+			! el.sheet.disabled &&
+			attributes( el ) === attributes( served ) &&
+			!! el.parentNode &&
+			!! served.parentNode &&
+			el.parentNode.nodeName === served.parentNode.nodeName &&
+			neighbour( el, 'previousElementSibling' ) === neighbour( served, 'previousElementSibling' ) &&
+			neighbour( el, 'nextElementSibling' ) === neighbour( served, 'nextElementSibling' );
+	},
+
+	/**
+	 * The rules that CSS text gives when parsed in a preview document, read from a style element that
+	 * applies to nothing.
+	 *
+	 * @param {Document} doc
+	 * @param {string} text
+	 * @return {string|null}
+	 */
+	parsedRuleText: function ( doc, text ) {
+		if ( ! doc.head ) {
+			return null;
+		}
+		var probe = doc.createElement( 'style' ),
+			rules;
+
+		probe.media = 'not all';
+		probe.textContent = text;
+		doc.head.appendChild( probe );
+		rules = this.ruleText( probe );
+		doc.head.removeChild( probe );
+
+		return rules;
+	},
+
+	/**
+	 * The layout wrapper of the preview as markup, without what the Live Editor and scripts add: the highlight
+	 * classes and inline style attributes (the cursor, stretched rows, widget scripts that size on load and resize).
+	 *
+	 * @param {Element} wrapper
+	 * @return {string}
+	 */
+	normalisedWrapper: function ( wrapper ) {
+		return panels.helpers.liveEditorStructure.normalisedWrapper( wrapper );
+	},
+
+	/**
+	 * Whether the preview still shows what the server rendered for the data it was loaded or last updated with:
+	 * the layout CSS blocks are the ones last installed and apply as printed, the style elements are the ones
+	 * recorded, and the layout wrapper's markup equals the response's.
+	 *
+	 * @param {Object} map this.previewMap
+	 * @param {Array} pairs swap.pairStyles() of the two responses.
+	 * @param {Document} servedDoc The parsed response for the data the preview shows.
+	 * @return {Object|null} `live` (the layout CSS blocks in the preview), `installed` (the blocks last installed) and
+	 *         `beforeWrapper`; null when the preview is not as served.
+	 */
+	previewIsAsServed: function ( map, pairs, servedDoc ) {
+		var thisView = this,
+			live = this.layoutCss( map.doc ),
+			served = this.layoutCss( servedDoc ),
+			installed = this.installedCss,
+			beforeWrapper = servedDoc.getElementById( map.wrapper.id );
+
+		if (
+			! live ||
+			! beforeWrapper ||
+			_.size( live ) !== pairs.length ||
+			! _.every( pairs, function ( pair ) {
+				var rules;
+
+				if ( ! _.has( live, pair.key ) || ! _.has( installed, pair.key ) || live[ pair.key ].text !== installed[ pair.key ].text ) {
+					return false;
+				}
+				rules = thisView.ruleText( live[ pair.key ].el );
+
+				return rules !== null &&
+					rules === thisView.parsedRuleText( map.doc, installed[ pair.key ].text ) &&
+					thisView.styleApplies( live[ pair.key ].el, served && served[ pair.key ] && served[ pair.key ].el );
+			} ) ||
+			! this.installedOwners ||
+			! sameElements( this.installedOwners, this.styleOwners( map.doc ) ) ||
+			this.normalisedWrapper( map.wrapper ) !== this.normalisedWrapper( beforeWrapper )
+		) {
+			return null;
+		}
+
+		return { live: live, installed: installed, beforeWrapper: beforeWrapper };
+	},
+
+	/**
+	 * After a style-only edit, replace the layout CSS in the preview when a reload would change nothing else.
+	 *
+	 * The editor sends the preview request twice (the data the preview shows, and the new data) as the
+	 * single-widget swap does, and parses both inertly. The CSS is replaced only when the two pages are the
+	 * same apart from the text of the layout style blocks, the blocks in the preview are the ones last
+	 * installed, the preview's layout is still what the server rendered, and nothing that changed holds
+	 * markup set up on document load. Otherwise, or on any error, the preview reloads.
+	 *
+	 * @param {Object} data The new builder data.
+	 * @return {boolean} True when an update started (it reloads by itself if it fails). False to try the next path.
+	 */
+	stylePreview: function ( data ) {
+		var swap = panels.helpers.liveEditorSwap,
+			patch = panels.helpers.liveEditorPatch,
+			map = this.previewMap,
+			request = this.previewRequest;
+
+		if (
+			this.previewReordered ||
+			! this.installedCss ||
+			! this.canChangePreviewInPlace() ||
+			! request ||
+			typeof window.fetch !== 'function' ||
+			typeof window.DOMParser !== 'function' ||
+			typeof window.URLSearchParams !== 'function'
+		) {
+			return false;
+		}
+
+		var origin;
+		try {
+			origin = map.doc.location.origin;
+		} catch ( e ) {
+			return false;
+		}
+		if ( ! swap.isSwapRoute( request.url, origin ) ) {
+			return false;
+		}
+
+		var next = patch.snapshot( this.builder.model, data ),
+			change = patch.styleChange( this.previewSnapshot, next );
+		if ( ! change ) {
+			return false;
+		}
+
+		// Everything that changed must be in the preview, and none of it set up on document load.
+		var scope = _.map( change.rows, function ( cid ) {
+				return map.rows[ cid ];
+			} ).concat( _.map( change.cells, function ( cid ) {
+				return map.cells[ cid ];
+			} ), _.map( change.widgets, function ( cid ) {
+				return map.widgets[ cid ];
+			} ) );
+		if ( _.some( scope, function ( el ) {
+			return ! el || swap.needsDocumentSetup( el );
+		} ) ) {
+			return false;
+		}
+
+		// One update at a time: a newer edit replaces an older one.
+		this.abortSwap();
+		var thisView = this,
+			revision = this.previewRevision,
+			controller = typeof AbortController === 'function' ? new AbortController() : null,
+			current = this.swapRequest = { controller: controller, generation: this.previewGeneration },
+			prevJson = JSON.stringify( this.previewSnapshot.data ),
+			nextJson = JSON.stringify( next.data ),
+			isCurrent = function () {
+				return thisView.swapRequest === current && current.generation === thisView.previewGeneration;
+			},
+			cache = this.swapCache,
+			before = cache && cache.dataJson === prevJson ?
+				Promise.resolve( { text: cache.text, doc: this.parsePreview( cache.text ) } ) :
+				this.fetchPreviewDocument( request, prevJson, controller ),
+			// A request that never settles must not leave the old styles in the preview: reload instead.
+			timer = setTimeout( function () {
+				if ( ! isCurrent() ) {
+					return;
+				}
+				thisView.swapRequest = null;
+				if ( controller ) {
+					controller.abort();
+				}
+				if ( thisView.$el.is( ':visible' ) ) {
+					thisView.refreshPreview( thisView.builder.model.getPanelsData() );
+				}
+			}, this.styleTimeout );
+
+		Promise.all( [ before, this.fetchPreviewDocument( request, nextJson, controller ) ] ).then( function ( results ) {
+			clearTimeout( timer );
+			if ( ! isCurrent() ) {
+				return;
+			}
+			thisView.swapRequest = null;
+
+			// The two renders are the same apart from the text of the layout style blocks.
+			var prevStyles = swap.layoutStyles( results[0].doc ),
+				nextStyles = swap.layoutStyles( results[1].doc ),
+				pairs = prevStyles && nextStyles && prevStyles.shell === nextStyles.shell ?
+					swap.pairStyles( prevStyles.styles, nextStyles.styles ) : null;
+			if ( ! pairs ) {
+				throw new Error( 'A reload would change more than the style.' );
+			}
+
+			// The preview must still be the one that was mapped, unchanged since the request began.
+			if ( thisView.previewRevision !== revision || thisView.previewReordered || ! thisView.canChangePreviewInPlace() || thisView.previewMap !== map ) {
+				throw new Error( 'The preview changed during the update.' );
+			}
+
+			// The layout CSS in the preview is the CSS last installed, and its markup is what the server rendered.
+			var held = thisView.previewIsAsServed( map, pairs, results[0].doc );
+			if ( ! held ) {
+				throw new Error( 'The preview is not what the server rendered.' );
+			}
+			var live = held.live,
+				installed = held.installed;
+
+			var written = false;
+			_.each( pairs, function ( pair ) {
+				if ( pair.after !== installed[ pair.key ].text ) {
+					live[ pair.key ].el.textContent = pair.after;
+					installed[ pair.key ] = { el: live[ pair.key ].el, text: pair.after };
+					written = true;
+				}
+			} );
+
+			if ( written ) {
+				// The new CSS holds the cell widths: the patched widths and the cached rules go.
+				map.widthRules = {};
+				if ( thisView.previewPatched ) {
+					thisView.writeWidths( {} );
+					thisView.previewWidths = {};
+				}
+				var cellIndex = 0;
+				_.each( next.rows, function ( row ) {
+					_.each( row.cells, function ( cell ) {
+						var cellData = next.data.grid_cells[ cellIndex++ ];
+						if ( cellData ) {
+							map.renderedWeights[ cell.cid ] = Number( cellData.weight );
+						}
+					} );
+				} );
+			}
+
+			thisView.previewSnapshot = next;
+			thisView.swapCache = { dataJson: nextJson, text: results[1].text };
+			thisView.previewRevision++;
+
+			if ( written ) {
+				var previewWindow = thisView.previewIframe[0].contentWindow;
+				previewWindow.dispatchEvent( new previewWindow.Event( 'resize' ) );
+			}
+		} ).catch( function ( error ) {
+			clearTimeout( timer );
+			// Aborted, or replaced by a newer update or a reload: that one owns the preview now.
+			if (
+				( error && error.name === 'AbortError' ) ||
+				current.generation !== thisView.previewGeneration ||
+				( thisView.swapRequest !== null && thisView.swapRequest !== current )
+			) {
+				return;
+			}
+
+			thisView.swapRequest = null;
+			if ( ! thisView.$el.is( ':visible' ) ) {
+				return;
+			}
+
+			// Reload the preview with the builder's current data.
+			thisView.refreshPreview( thisView.builder.model.getPanelsData() );
+		} );
+
+		return true;
+	},
+
+	/**
+	 * A widget that was just added loads its form in the background, which fills in its `raw` and `style` settings
+	 * without a refresh, and the server then renders it differently (a style wrapper). When that happens, render
+	 * the widget again, as a single-widget edit does, so the preview and the data it is compared with agree.
+	 *
+	 * @param {string[]} cids The added widgets.
+	 * @param {Function} sidebarWidget Finds a widget in the Live Editor sidebar by cid.
+	 */
+	settleAddedWidgets: function ( cids, sidebarWidget ) {
+		var thisView = this,
+			generation = this.previewGeneration,
+			patch = panels.helpers.liveEditorPatch,
+			events = 'change:raw change:style change:values',
+			settle = function ( tries ) {
+				// The form sets `raw` first and the style right after, in the same call.
+				setTimeout( function () {
+					if ( generation !== thisView.previewGeneration || ! thisView.$el.is( ':visible' ) ) {
+						return;
+					}
+
+					// An update is being applied: a form that changed meanwhile is looked at once it is done.
+					if ( thisView.swapRequest ) {
+						if ( tries > 0 ) {
+							settle( tries - 1 );
+						} else {
+							// The update has not finished in all this time: do not leave the preview behind the data.
+							thisView.abortSwap();
+							thisView.refreshPreview( thisView.builder.model.getPanelsData() );
+						}
+						return;
+					}
+
+					var data = thisView.builder.model.getPanelsData(),
+						changed = patch.changedWidgets( thisView.previewSnapshot, patch.snapshot( thisView.builder.model, data ) );
+
+					// Nothing the preview shows has changed, or the structure did and that refresh handles it. Otherwise one
+					// widget is rendered again, and anything else reloads.
+					if ( ! changed || ! changed.length ) {
+						return;
+					}
+					if ( ! thisView.swapPreview( data ) ) {
+						thisView.refreshPreview( data );
+						return;
+					}
+
+					// A request that never settles must not leave the old widget in the preview: reload instead.
+					var request = thisView.swapRequest;
+					setTimeout( function () {
+						if ( request && thisView.swapRequest === request && request.generation === thisView.previewGeneration ) {
+							thisView.abortSwap();
+							if ( thisView.$el.is( ':visible' ) ) {
+								thisView.refreshPreview( thisView.builder.model.getPanelsData() );
+							}
+						}
+					}, thisView.styleTimeout );
+				}, tries === 60 ? 0 : 300 );
+			};
+
+		_.each( cids, function ( cid ) {
+			var view = sidebarWidget( cid ).data( 'view' ),
+				model = view && view.model,
+				listener = function () {
+					settle( 60 );
+				};
+
+			if ( ! model ) {
+				return;
+			}
+
+			// The form may have loaded while the preview was being fetched; a duplicate keeps `raw` from its source, so
+			// the settings the form saves are watched as well.
+			settle( 60 );
+			model.on( events, listener );
+			thisView.previewListeners.push( { cid: cid, off: function () {
+				model.off( events, listener );
+			} } );
+		} );
+	},
+
+	/**
+	 * After widgets or rows were added or removed, change the preview in place when a reload would change
+	 * nothing else.
+	 *
+	 * The editor sends the preview request twice (the data the preview shows, and the new data), as the style
+	 * path does, and parses both inertly. The preview changes only when the two pages are the same outside the layout
+	 * wrapper apart from the layout CSS, the preview is as the server rendered it, every widget that is added,
+	 * removed or renumbered is of a class on the swap allow list, nothing that is added needs document-load setup,
+	 * no retained row, cell or widget has a server-rendered inline style that differs, and the preview's wrapper
+	 * changed on a copy equals the response's wrapper. Otherwise, or on any error, the preview reloads.
+	 *
+	 * @param {Object} data The new builder data.
+	 * @return {boolean} True when an update started (it reloads by itself if it fails). False to try the next path.
+	 */
+	structurePreview: function ( data ) {
+		var swap = panels.helpers.liveEditorSwap,
+			patch = panels.helpers.liveEditorPatch,
+			structure = panels.helpers.liveEditorStructure,
+			map = this.previewMap,
+			request = this.previewRequest;
+
+		if (
+			this.previewReordered ||
+			! this.installedCss ||
+			! this.canChangePreviewInPlace() ||
+			! request ||
+			typeof window.fetch !== 'function' ||
+			typeof window.DOMParser !== 'function' ||
+			typeof window.URLSearchParams !== 'function' ||
+			typeof panelsOptions === 'undefined' ||
+			! _.isArray( panelsOptions.live_editor_swap_widgets )
+		) {
+			return false;
+		}
+
+		var origin;
+		try {
+			origin = map.doc.location.origin;
+		} catch ( e ) {
+			return false;
+		}
+		if ( ! swap.isSwapRoute( request.url, origin ) ) {
+			return false;
+		}
+
+		var next = patch.snapshot( this.builder.model, data ),
+			change = patch.structureChange( this.previewSnapshot, next );
+		if ( ! change ) {
+			return false;
+		}
+
+		// Only widgets that opted in are created, removed or renumbered in place: a loaded script may hold
+		// timers or handlers that markup cannot show. A shortcode or URL in a widget that is added, removed or renumbered can
+		// render markup set up on load.
+		var prevWidgets = this.previewSnapshot.data.widgets,
+			nextWidgets = next.data.widgets,
+			allowed = panelsOptions.live_editor_swap_widgets,
+			widgetData = function ( cid ) {
+				return change.after.widgets[ cid ] ? nextWidgets[ change.after.widgets[ cid ].index ] : prevWidgets[ change.before.widgets[ cid ].index ];
+			};
+		if (
+			_.some( change.affected.concat( change.addedWidgets ), function ( cid ) {
+				return ! swap.isSwapWidget( widgetData( cid ), allowed );
+			} ) ||
+			_.some( change.addedWidgets.concat( change.affected ), function ( cid ) {
+				return swap.hasDeferredContent( widgetData( cid ) );
+			} )
+		) {
+			return false;
+		}
+
+		// One update at a time: a newer edit replaces an older one.
+		this.abortSwap();
+		var thisView = this,
+			wrapperId = map.wrapper.id,
+			sidebarWidget = function ( cid ) {
+				return thisView.$( '.so-live-editor-builder .so-widget' ).filter( function () {
+					var view = $( this ).data( 'view' );
+
+					return !! view && !! view.model && view.model.cid === cid;
+				} );
+			},
+			revision = this.previewRevision,
+			controller = typeof AbortController === 'function' ? new AbortController() : null,
+			current = this.swapRequest = { controller: controller, generation: this.previewGeneration },
+			prevJson = JSON.stringify( this.previewSnapshot.data ),
+			nextJson = JSON.stringify( next.data ),
+			isCurrent = function () {
+				return thisView.swapRequest === current && current.generation === thisView.previewGeneration;
+			},
+			cache = this.swapCache,
+			before = cache && cache.dataJson === prevJson ?
+				Promise.resolve( { text: cache.text, doc: this.parsePreview( cache.text ) } ) :
+				this.fetchPreviewDocument( request, prevJson, controller ),
+			// A request that never settles must not leave the old preview in place: reload instead.
+			timer = setTimeout( function () {
+				if ( ! isCurrent() ) {
+					return;
+				}
+				thisView.swapRequest = null;
+				if ( controller ) {
+					controller.abort();
+				}
+				if ( thisView.$el.is( ':visible' ) ) {
+					thisView.refreshPreview( thisView.builder.model.getPanelsData() );
+				}
+			}, this.styleTimeout );
+
+		Promise.all( [ before, this.fetchPreviewDocument( request, nextJson, controller ) ] ).then( function ( results ) {
+			clearTimeout( timer );
+			if ( ! isCurrent() ) {
+				return;
+			}
+			thisView.swapRequest = null;
+
+			// The pages are the same outside the layout wrapper apart from the layout CSS.
+			var prevStyles = swap.layoutStyles( results[0].doc, wrapperId ),
+				nextStyles = swap.layoutStyles( results[1].doc, wrapperId ),
+				pairs = prevStyles && nextStyles && prevStyles.shell === nextStyles.shell ?
+					swap.pairStyles( prevStyles.styles, nextStyles.styles ) : null;
+			if ( ! pairs ) {
+				throw new Error( 'A reload would change more than the layout.' );
+			}
+
+			// The preview must still be the one that was mapped, unchanged since the request began.
+			if ( thisView.previewRevision !== revision || thisView.previewReordered || ! thisView.canChangePreviewInPlace() || thisView.previewMap !== map ) {
+				throw new Error( 'The preview changed during the update.' );
+			}
+
+			var held = thisView.previewIsAsServed( map, pairs, results[0].doc ),
+				afterWrapper = results[1].doc.getElementById( wrapperId );
+			if ( ! held || ! afterWrapper ) {
+				throw new Error( 'The preview is not what the server rendered.' );
+			}
+
+			// What is added holds nothing set up on document load, and what is kept renders the same inline styles.
+			var added = structure.addedElements( afterWrapper, change );
+			if (
+				_.some( added.rows.concat( added.widgets, structure.renumberedElements( held.beforeWrapper, change ), structure.removedElements( held.beforeWrapper, change ) ), function ( el ) {
+					return swap.needsDocumentSetup( el );
+				} ) ||
+				structure.unexpectedRowMarkup( afterWrapper, change ) ||
+				structure.serverStylesDiffer( held.beforeWrapper, afterWrapper, change )
+			) {
+				throw new Error( 'A reload would change more than the structure.' );
+			}
+
+			// Every added widget has its widget in the sidebar to bind to.
+			if ( _.some( change.addedWidgets, function ( cid ) {
+				return sidebarWidget( cid ).length !== 1;
+			} ) ) {
+				throw new Error( 'A new widget is not in the sidebar.' );
+			}
+
+			// Try the change on a copy first: the copy must equal the server's wrapper.
+			var trial = map.wrapper.cloneNode( true );
+			structure.syncStructure( trial, afterWrapper, change );
+			if ( thisView.normalisedWrapper( trial ) !== thisView.normalisedWrapper( afterWrapper ) ) {
+				throw new Error( 'The changed preview would not equal the server render.' );
+			}
+
+			// The change itself. From here a failure reloads.
+			structure.syncStructure( map.wrapper, afterWrapper, change );
+
+			var newMap = thisView.buildPreviewMap( map.doc, next );
+			if ( ! newMap ) {
+				throw new Error( 'The changed preview cannot be mapped.' );
+			}
+
+			// The new layout CSS, and no patched widths: the server's CSS holds the cell widths.
+			_.each( pairs, function ( pair ) {
+				if ( pair.after !== held.installed[ pair.key ].text ) {
+					held.live[ pair.key ].el.textContent = pair.after;
+					held.installed[ pair.key ] = { el: held.live[ pair.key ].el, text: pair.after };
+				}
+			} );
+			thisView.previewMap = newMap;
+			// A widget can hold a style element: the recorded style owners are the ones the new preview has.
+			thisView.installedOwners = thisView.styleOwners( map.doc );
+			thisView.writeWidths( {} );
+			thisView.previewWidths = {};
+
+			// What the preview gets when it loads: disabled links in the new rows (a row or cell filter can print a link outside
+			// a widget), then hover and click to edit for the new widgets.
+			_.each( change.addedRows, function ( cid ) {
+				thisView.disablePreviewLinks( $( newMap.rows[ cid ] ) );
+			} );
+			_.each( change.addedWidgets, function ( cid ) {
+				var node = newMap.widgets[ cid ],
+					$sidebar = sidebarWidget( cid );
+
+				thisView.disablePreviewLinks( $( node ) );
+				thisView.bindPreviewWidget( $( node ), $sidebar );
+			} );
+
+			// A removed widget needs no more watching.
+			thisView.previewListeners = _.filter( thisView.previewListeners, function ( listener ) {
+				if ( _.contains( change.removedWidgets, listener.cid ) ) {
+					listener.off();
+					return false;
+				}
+
+				return true;
+			} );
+
+			thisView.previewSnapshot = next;
+			thisView.swapCache = { dataJson: nextJson, text: results[1].text };
+			thisView.previewPatched = false;
+			thisView.previewRevision++;
+			thisView.settleAddedWidgets( change.addedWidgets, sidebarWidget );
+
+			var previewWindow = thisView.previewIframe[0].contentWindow;
+			previewWindow.dispatchEvent( new previewWindow.Event( 'resize' ) );
+		} ).catch( function ( error ) {
+			clearTimeout( timer );
+			// Aborted, or replaced by a newer update or a reload: that one owns the preview now.
+			if (
+				( error && error.name === 'AbortError' ) ||
+				current.generation !== thisView.previewGeneration ||
+				( thisView.swapRequest !== null && thisView.swapRequest !== current )
+			) {
+				return;
+			}
+
+			thisView.swapRequest = null;
+			if ( ! thisView.$el.is( ':visible' ) ) {
+				return;
+			}
+
+			// Reload the preview with the builder's current data.
 			thisView.refreshPreview( thisView.builder.model.getPanelsData() );
 		} );
 
@@ -8999,6 +10527,10 @@ module.exports = Backbone.View.extend( {
 		this.previewWidths = widths;
 		this.previewSnapshot = next;
 		this.previewPatched = true;
+		this.previewRevision++;
+		if ( ops.reordered ) {
+			this.previewReordered = true;
+		}
 
 		// Widgets that measure their layout listen for this.
 		var previewWindow = this.previewIframe[0].contentWindow;
@@ -9229,7 +10761,7 @@ module.exports = Backbone.View.extend( {
 	}
 } );
 
-},{}],31:[function(require,module,exports){
+},{}],32:[function(require,module,exports){
 var panels = window.panels, $ = jQuery;
 
 var mergeContextualActions = function( baseActions, customActions, priorityMap ) {
@@ -9798,7 +11330,7 @@ module.exports = Backbone.View.extend( {
 	},
 } );
 
-},{}],32:[function(require,module,exports){
+},{}],33:[function(require,module,exports){
 var panels = window.panels, $ = jQuery;
 
 module.exports = Backbone.View.extend( {
@@ -10322,7 +11854,7 @@ module.exports = Backbone.View.extend( {
 
 } );
 
-},{}],33:[function(require,module,exports){
+},{}],34:[function(require,module,exports){
 var panels = window.panels, $ = jQuery;
 
 var mergeContextualActions = function( baseActions, customActions, priorityMap ) {
@@ -10731,7 +12263,7 @@ module.exports = Backbone.View.extend( {
 
 } );
 
-},{}],34:[function(require,module,exports){
+},{}],35:[function(require,module,exports){
 var $ = jQuery;
 
 var customHtmlWidget = {
@@ -10758,7 +12290,7 @@ var customHtmlWidget = {
 
 module.exports = customHtmlWidget;
 
-},{}],35:[function(require,module,exports){
+},{}],36:[function(require,module,exports){
 var customHtmlWidget = require( './custom-html-widget' );
 var mediaWidget = require( './media-widget' );
 var textWidget = require( './text-widget' );
@@ -10796,7 +12328,7 @@ var jsWidget = {
 
 module.exports = jsWidget;
 
-},{"./custom-html-widget":34,"./media-widget":36,"./text-widget":37}],36:[function(require,module,exports){
+},{"./custom-html-widget":35,"./media-widget":37,"./text-widget":38}],37:[function(require,module,exports){
 var $ = jQuery;
 
 var mediaWidget = {
@@ -10836,7 +12368,7 @@ var mediaWidget = {
 
 module.exports = mediaWidget;
 
-},{}],37:[function(require,module,exports){
+},{}],38:[function(require,module,exports){
 var $ = jQuery;
 
 var textWidget = {
@@ -10880,4 +12412,4 @@ var textWidget = {
 
 module.exports = textWidget;
 
-},{}]},{},[20]);
+},{}]},{},[21]);

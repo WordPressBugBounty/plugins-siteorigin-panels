@@ -3,8 +3,8 @@ Tags: page builder, website builder, responsive design, drag and drop, visual ed
 Requires at least: 5.9
 Tested up to: 7.1
 Requires PHP: 7.0.0
-Stable tag: 2.38.0
-Build time: 2026-10-19T23:00:07+01:00
+Stable tag: 2.39.0
+Build time: 2026-11-30T23:20:56+02:00
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl.html
 Donate link: https://siteorigin.com/downloads/premium/
@@ -120,6 +120,21 @@ Page Builder is compatible with the vast majority of third-party plugins and wid
 SiteOrigin offers a single premium plugin that enhances and extends Page Builder, the Widgets Bundle, SiteOrigin CSS and all of our free themes. Find out more about [SiteOrigin Premium](https://siteorigin.com/downloads/premium/) and the powerful addons it offers.
 
 == Changelog ==
+
+= 2.39.0 – 30 November 2026 =
+* Styles: Added a Heading Color setting to the column and widget Design settings. It colors the headings inside the column or widget, including links in those headings.
+* Live Editor: Adding and removing rows and widgets, and editing row, column and widget styles, now update the preview without a full reload.
+* Live Editor: Kept the start of a tall preview error message reachable in short windows.
+* Build: Included the Live Editor preview error message styles and the widget area stretched row styles that were missing from the 2.38.0 package.
+* Widgets: Fixed widgets registered as objects, such as the Polylang Language switcher, showing as not available on WordPress 7.1.
+* Builder: Fixed new tabs and panes in widgets that hold a layout per pane, such as Tabs Widget for Page Builder, locking with "Layout data has no grid cells".
+* Rows: Fixed full width rows when the theme container selector uses a child combinator or the container has a fixed width, and stopped the container override printing on search and archive pages.
+* Rows: Stretched full width rows when a caching plugin delays the inline styling settings, such as LiteSpeed Cache in Delayed mode.
+* WP Rocket: Opening and editing a page in Page Builder no longer purges the whole site cache. Saving still purges as before.
+* WPML: Added translation for the Post Loop title, the Block and Video widgets, the legacy (PB) widgets and the Widgets Bundle Button Grid.
+* Settings: Matched the Save Settings button, text fields and selects to the compact WordPress admin size.
+* Developer: Added the `siteorigin_panels_layout_block_markup_removed` action, which reports when a Layout Block save removes markup from a widget.
+* Developer: The `siteorigin_panels_live_editor_swap_widgets` filter now also lists the widgets the Live Editor may add and remove in place.
 
 = 2.38.0 – 19 October 2026 =
 * Live Editor: Fixed the preview on WordPress 7.1, where rows and widgets couldn't be highlighted or clicked to edit.

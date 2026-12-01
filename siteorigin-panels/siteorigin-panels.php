@@ -3,7 +3,7 @@
 Plugin Name: Page Builder by SiteOrigin
 Plugin URI: https://siteorigin.com/page-builder/
 Description: A drag and drop, responsive page builder that simplifies building your website.
-Version: 2.38.0
+Version: 2.39.0
 Author: SiteOrigin
 Author URI: https://siteorigin.com
 License: GPL3
@@ -11,7 +11,7 @@ License URI: http://www.gnu.org/licenses/gpl.html
 Donate link: https://siteorigin.com/downloads/premium/
 */
 
-define( 'SITEORIGIN_PANELS_VERSION', '2.38.0' );
+define( 'SITEORIGIN_PANELS_VERSION', '2.39.0' );
 // Contract version of the siteorigin_panels_layout_update_pre_write filter; bump on a breaking change to its arguments or meaning.
 define( 'SITEORIGIN_PANELS_LAYOUT_UPDATE_PRE_WRITE', 1 );
 
